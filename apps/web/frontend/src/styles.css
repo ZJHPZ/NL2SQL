@@ -6811,3 +6811,53 @@ table.grid td.mono {
     padding: 14px;
   }
 }
+
+/* ================================================================
+   v12.x 视觉精修收口（里奥 · 只覆盖、不删历史段）
+   用现有 design token 收敛几处真实渲染暴露的细节问题：
+   1) SQL 编辑器长 SQL 横向截断 → 自动换行
+   2) 结果页四块（状态条/结论/SQL/结果）边界过弱 → 提强分隔线
+   3) 右下「问」印章盖住内容底部 → 主列底部留白
+   4) 执行过程与结果块之间的垂直节奏
+   ================================================================ */
+
+/* 1) SQL 编辑器：长语句换行而非横向溢出（textarea 默认 pre-wrap，
+      但强制显式声明，避免历史段里 resize/width 叠加导致截断观感） */
+.sqlpanel .sqlpanel-editor {
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  word-break: break-word;
+}
+
+/* 2) 结果页主列：四个逻辑块（状态条 → 结论 → SQL → 结果表）用一条
+      更实的墨线分开，让「这是结论 / 这是证据」一眼可辨。 */
+.work > .statusbar {
+  border-bottom-color: var(--rule-strong);
+}
+.work > .sqlpanel {
+  border-color: var(--rule-strong);
+}
+.work > .result {
+  border-color: var(--rule-strong);
+}
+
+/* 3) 结论与 SQL 的材质再拉开一档：结论保持纸面（透明+顶墨线），
+      SQL 证据块用深一档纸色，避免两者在纸底上糊成一片。 */
+.work > .sqlpanel {
+  background: var(--paper-2);
+}
+.work > .sqlpanel .sqlpanel-editor {
+  background: var(--paper);
+}
+
+/* 4) 右下「问」印章（fixed，54px + bottom 26px）会盖住滚动到底的
+      内容；给主列底部留出足够呼吸空间，避免操作区被遮挡。 */
+.work {
+  padding-bottom: 96px;
+}
+
+/* 5) 执行过程（<details>）与下方结果块之间收一点间距，消除
+      「返回提问 → 执行过程」段落的突兀空档感。 */
+.work > .stream-done {
+  margin-bottom: 18px;
+}
