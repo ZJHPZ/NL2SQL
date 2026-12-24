@@ -44,7 +44,6 @@ PyPI 包 `embedded-postgres` 自带 PostgreSQL 18 的 Windows 二进制：
 """
 from __future__ import annotations
 
-import io
 import json
 import os
 import shutil
@@ -55,8 +54,12 @@ import time
 import traceback
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-if hasattr(sys.stdout, "buffer"):
-    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
+# 只在脚本直接运行时修正 Windows 控制台编码；被 pytest/其他模块 import 时不动 sys.stdout
+if __name__ == "__main__":
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GOLDEN_DB = os.path.join(ROOT, "golden_set", "ecommerce.db")

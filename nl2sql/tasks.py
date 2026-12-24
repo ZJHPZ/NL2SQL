@@ -104,6 +104,12 @@ _AI_TS_FORMAT = "%Y-%m-%d %H:%M"
 _AUTHOR_USER = "user"
 _AUTHOR_AI = "ai"
 
+# 任务库自己的 schema 版本（PRAGMA user_version）。
+# 与 storage 的 app.db 版本（storage/migrations.py）相互独立：任务库是
+# 另一个文件、另一条演进线。以后加列/加表都走 _migrate_vN，不再"打开时
+# 顺手 PRAGMA table_info 补一遍"——补列逻辑只属于 v1。
+TASKS_SCHEMA_VERSION = 1
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS task (
     task_id      TEXT PRIMARY KEY,
@@ -743,42 +749,64 @@ class TaskStore:
             conn.close()
 
     def _init_schema(self) -> None:
+        """建库 + 版本化迁移。
+
+        旧任务库（本版本之前）没有 `user_version`，且可能缺 `source_id` /
+        `folder` / `kind` 列。`_migrate_v1` 保持"补列而不是重建表"，可重复
+        执行；迁移完成后写入版本号，之后再打开就只做版本检查。
+        """
         with self._connect() as conn:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(_SCHEMA)
-            # 兼容早期任务库：加列而不是重建表。
-            #   task 早期无 source_id，本轮新增 folder / kind；
-            #   task_revision 早期无 source_id。
-            for table in ("task", "task_revision"):
-                columns = {
-                    row["name"]
-                    for row in conn.execute(f"PRAGMA table_info({table})")
-                }
-                if "source_id" not in columns:
-                    conn.execute(
-                        f"ALTER TABLE {table} ADD COLUMN "
-                        "source_id TEXT NOT NULL DEFAULT ''"
-                    )
-            task_columns = {
-                row["name"] for row in conn.execute("PRAGMA table_info(task)")
+            version = int(conn.execute("PRAGMA user_version").fetchone()[0] or 0)
+            if version > TASKS_SCHEMA_VERSION:
+                raise TaskError(
+                    f"任务库版本 {version} 高于当前程序支持的 "
+                    f"{TASKS_SCHEMA_VERSION}，请升级程序后再打开"
+                )
+            while version < TASKS_SCHEMA_VERSION:
+                version += 1
+                migrate = getattr(self, f"_migrate_v{version}", None)
+                if migrate is None:  # pragma: no cover - 版本常量写错才会到这
+                    raise TaskError(f"缺少任务库迁移脚本 v{version}")
+                migrate(conn)
+                conn.execute(f"PRAGMA user_version = {version}")
+
+    def _migrate_v1(self, conn: sqlite3.Connection) -> None:
+        """v1：把早期任务库补齐到当前列集，并建四层数仓默认目录。"""
+        # 兼容早期任务库：加列而不是重建表。
+        #   task 早期无 source_id，本轮新增 folder / kind；
+        #   task_revision 早期无 source_id。
+        for table in ("task", "task_revision"):
+            columns = {
+                row["name"]
+                for row in conn.execute(f"PRAGMA table_info({table})")
             }
-            if "folder" not in task_columns:
+            if "source_id" not in columns:
                 conn.execute(
-                    "ALTER TABLE task ADD COLUMN folder TEXT NOT NULL DEFAULT ''"
+                    f"ALTER TABLE {table} ADD COLUMN "
+                    "source_id TEXT NOT NULL DEFAULT ''"
                 )
-            if "kind" not in task_columns:
-                conn.execute(
-                    "ALTER TABLE task ADD COLUMN kind TEXT NOT NULL DEFAULT 'sql'"
-                )
-            # 首次打开任务库时自动建四个数仓目录（ODS → DWD → DWM → ADS）。
-            # 用 INSERT OR IGNORE 保证幂等：已有项目不会被重复插入或覆盖。
-            now = self._now()
-            for path in DEFAULT_TASK_FOLDERS:
-                conn.execute(
-                    "INSERT OR IGNORE INTO task_folder (path, created_by, created_at) "
-                    "VALUES (?, 'system', ?)",
-                    (path, now),
-                )
+        task_columns = {
+            row["name"] for row in conn.execute("PRAGMA table_info(task)")
+        }
+        if "folder" not in task_columns:
+            conn.execute(
+                "ALTER TABLE task ADD COLUMN folder TEXT NOT NULL DEFAULT ''"
+            )
+        if "kind" not in task_columns:
+            conn.execute(
+                "ALTER TABLE task ADD COLUMN kind TEXT NOT NULL DEFAULT 'sql'"
+            )
+        # 首次打开任务库时自动建四个数仓目录（ODS → DWD → DWM → ADS）。
+        # 用 INSERT OR IGNORE 保证幂等：已有项目不会被重复插入或覆盖。
+        now = self._now()
+        for path in DEFAULT_TASK_FOLDERS:
+            conn.execute(
+                "INSERT OR IGNORE INTO task_folder (path, created_by, created_at) "
+                "VALUES (?, 'system', ?)",
+                (path, now),
+            )
 
     # ------------------------------------------------------------ 查询
     def list(self, *, limit: int | None = None) -> list[Task]:

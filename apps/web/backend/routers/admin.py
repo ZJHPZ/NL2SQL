@@ -26,6 +26,17 @@ from nl2sql.config_file import (
 from nl2sql.contracts.tool import CAPABILITIES
 
 from ..deps import get_engine
+from ..schemas import (
+    CapabilitiesUpdateResponse,
+    ConfigTextResponse,
+    ConfigWriteResponse,
+    LoopUpdateResponse,
+    PluginToggleResponse,
+    ReloadResponse,
+    StatsResponse,
+    ToolsResponse,
+    ToolToggleResponse,
+)
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
 
@@ -121,7 +132,7 @@ def _capability_payload(granted: set[str]) -> list[dict[str, Any]]:
 
 
 # --------------------------------------------------------------------- 读
-@router.get("/tools")
+@router.get("/tools", response_model=ToolsResponse)
 def list_tools(engine: Any = Depends(get_engine)) -> dict[str, Any]:
     """插件与工具总览：界面「看得见」的全部数据。"""
     engine.connect()
@@ -258,7 +269,7 @@ def list_tools(engine: Any = Depends(get_engine)) -> dict[str, Any]:
     }
 
 
-@router.get("/stats")
+@router.get("/stats", response_model=StatsResponse)
 def admin_stats(days: int = 30,
                 engine: Any = Depends(get_engine)) -> dict[str, Any]:
     """使用统计（M5）：问答次数 / 状态分布 / 失败率 / 延迟分位 / 工具调用。
@@ -275,7 +286,7 @@ def admin_stats(days: int = 30,
     return engine.stats(since=since)
 
 
-@router.get("/config")
+@router.get("/config", response_model=ConfigTextResponse)
 def read_config(engine: Any = Depends(get_engine)) -> dict[str, Any]:
     """配置文件原文。界面允许直接编辑——个人工具的用户就是开发者。"""
     path = _cfg_path(engine)
@@ -299,7 +310,7 @@ def read_config(engine: Any = Depends(get_engine)) -> dict[str, Any]:
 
 
 # --------------------------------------------------------------------- 写
-@router.post("/plugins/toggle")
+@router.post("/plugins/toggle", response_model=PluginToggleResponse)
 def toggle_plugin(req: TogglePluginRequest,
                   engine: Any = Depends(get_engine)) -> dict[str, Any]:
     """启用/停用某个外部插件。
@@ -352,7 +363,7 @@ def toggle_plugin(req: TogglePluginRequest,
     }
 
 
-@router.post("/tools/toggle")
+@router.post("/tools/toggle", response_model=ToolToggleResponse)
 def toggle_tool(req: ToggleToolRequest,
                 engine: Any = Depends(get_engine)) -> dict[str, Any]:
     """启用/停用某个工具。**这是收紧操作**，方向与能力授予相反。"""
@@ -385,7 +396,7 @@ def toggle_tool(req: ToggleToolRequest,
     }
 
 
-@router.post("/capabilities")
+@router.post("/capabilities", response_model=CapabilitiesUpdateResponse)
 def update_capabilities(req: CapabilityRequest,
                         engine: Any = Depends(get_engine)) -> dict[str, Any]:
     """授予 / 收窄能力。
@@ -439,7 +450,7 @@ def update_capabilities(req: CapabilityRequest,
     }
 
 
-@router.post("/loop")
+@router.post("/loop", response_model=LoopUpdateResponse)
 def update_loop(req: LoopRequest,
                 engine: Any = Depends(get_engine)) -> dict[str, Any]:
     """改 agent 循环参数。**热生效**，无需重启。"""
@@ -473,7 +484,7 @@ def update_loop(req: LoopRequest,
     }
 
 
-@router.post("/config")
+@router.post("/config", response_model=ConfigWriteResponse)
 def write_config(req: ConfigTextRequest,
                  engine: Any = Depends(get_engine)) -> dict[str, Any]:
     """整份写回配置原文。
@@ -519,7 +530,7 @@ def write_config(req: ConfigTextRequest,
     }
 
 
-@router.post("/reload")
+@router.post("/reload", response_model=ReloadResponse)
 def reload_engine(engine: Any = Depends(get_engine)) -> dict[str, Any]:
     """重新读配置并重新装配工具集。
 

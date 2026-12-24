@@ -11,7 +11,6 @@
 """
 from __future__ import annotations
 
-import io
 import json
 import os
 import shutil
@@ -20,8 +19,12 @@ import time
 import traceback
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-if hasattr(sys.stdout, "buffer"):
-    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
+# 只在脚本直接运行时修正 Windows 控制台编码；被 pytest/其他模块 import 时不动 sys.stdout
+if __name__ == "__main__":
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GOLDEN_DB = os.path.join(ROOT, "golden_set", "ecommerce.db")
@@ -229,9 +232,10 @@ def test_offline(work: str) -> None:
     check(bool(p_loose.measures), "宽松模式下同一问题可作答（strict 为附加约束）")
 
     # 9) describe 不泄露密钥
-    prov = OpenAICompatProvider(api_key="sk-secret-xyz", model="deepseek-chat")
+    # 占位符用尖括号写法，既能被机密扫描识别为占位符，又不影响「不回显」断言
+    prov = OpenAICompatProvider(api_key="<test-key>", model="deepseek-chat")
     d = HybridPlanner(rule, LLMPlanner(prov, model)).describe()
-    check("sk-secret-xyz" not in json.dumps(d), "★ describe() 不回显密钥",
+    check("<test-key>" not in json.dumps(d), "★ describe() 不回显密钥",
           json.dumps(d, ensure_ascii=False))
     check(d["llm_available"] is True, "describe() 报告模型可用性")
 

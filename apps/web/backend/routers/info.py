@@ -12,7 +12,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, Request
 
 from ..deps import get_engine, get_project_entry
-from ..schemas import HistoryItem, InfoResponse
+from ..schemas import HealthResponse, HistoryItem, InfoResponse
 
 router = APIRouter(prefix="/api", tags=["info"])
 
@@ -59,13 +59,13 @@ def info(request: Request) -> InfoResponse:
 
     snapshot: dict[str, Any] = {}
     try:
-        sid = cfg.resolve_source().source_id
-        meta = engine._catalog.snapshot_meta(sid)  # noqa: SLF001
-        if meta is not None:
+        # 门面公开出口：不再摸 engine._catalog。
+        info = engine.snapshot_info() or {}
+        if info:
             snapshot = {
-                "fingerprint": meta.fingerprint,
-                "captured_at": meta.captured_at,
-                "table_count": meta.table_count,
+                "fingerprint": info.get("fingerprint", ""),
+                "captured_at": info.get("captured_at", ""),
+                "table_count": info.get("table_count", 0),
             }
     except Exception:  # noqa: BLE001
         snapshot = {}
@@ -96,7 +96,7 @@ def info(request: Request) -> InfoResponse:
     cache_info: dict[str, Any] = {"enabled": cfg.cache.enabled,
                                   "ttl_seconds": cfg.cache.ttl_seconds}
     try:
-        cache_info.update(engine._cache.stats() if engine._cache else {})  # noqa: SLF001
+        cache_info.update(engine.cache_stats())
     except Exception:  # noqa: BLE001
         pass
 
@@ -159,7 +159,7 @@ def history(source_id: str | None = None, limit: int = 50,
     ]
 
 
-@router.get("/health")
+@router.get("/health", response_model=HealthResponse)
 def health(request: Request,
            engine: Any = Depends(get_engine)) -> dict[str, Any]:
     """轻量健康检查，供界面轮询与启动自检。"""

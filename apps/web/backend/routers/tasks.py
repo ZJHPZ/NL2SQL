@@ -32,19 +32,41 @@ from nl2sql.tasks import (
 from .. import sync_runner, workflow_runner, write_runner
 from ..projects import DEFAULT_PROJECT_ID, ProjectHub
 from ..schemas import (
+    OkResponse,
     SyncCommitRequest,
+    SyncCommitResponse,
+    SyncInfoResponse,
+    SyncPreviewResponse,
     TaskCreateRequest,
+    TaskCreateResponse,
+    TaskDetailResponse,
     TaskFolderCreateRequest,
+    TaskFolderCreateResponse,
+    TaskFolderDeleteResponse,
+    TaskFolderListResponse,
     TaskFolderRenameRequest,
+    TaskFolderRenameResponse,
+    TaskListResponse,
     TaskMoveRequest,
+    TaskMoveResponse,
+    TaskRestoreResponse,
+    TaskRevisionsResponse,
     TaskRunRequest,
+    TaskRunResponse,
+    TaskSummary,
     TaskUpdateRequest,
+    WorkflowRunDetailResponse,
+    WorkflowRunsResponse,
+    WorkflowScheduleResponse,
     WorkflowScheduleUpdate,
+    WorkflowStartResponse,
+    WriteAuditListResponse,
     WriteCommitRequest,
+    WriteCommitResponse,
     WriteDryRunRequest,
+    WriteDryRunResponse,
 )
 from ..serializers import outcome_to_response
-from ..task_exec import execute_readonly as _execute_readonly
 from ..task_exec import run_sql_task
 from ..workflow_schedule import next_fire_text, validate_cron
 
@@ -107,7 +129,7 @@ def _clamp_limit(raw: int | None, default: int = 50, maximum: int = 200) -> int:
 
 
 # ================================================================== 列表/详情
-@router.get("/projects/{project_id}/tasks")
+@router.get("/projects/{project_id}/tasks", response_model=TaskListResponse)
 def list_tasks(project_id: str, request: Request,
                limit: int = 50) -> dict[str, Any]:
     hub = _hub(request)
@@ -117,7 +139,7 @@ def list_tasks(project_id: str, request: Request,
             "total": store.count()}
 
 
-@router.post("/projects/{project_id}/tasks")
+@router.post("/projects/{project_id}/tasks", response_model=TaskCreateResponse)
 def create_task(project_id: str, req: TaskCreateRequest,
                 request: Request) -> dict[str, Any]:
     hub = _hub(request)
@@ -133,7 +155,7 @@ def create_task(project_id: str, req: TaskCreateRequest,
     return {"task": _summary(task), "revision": task.revision}
 
 
-@router.get("/projects/{project_id}/tasks/{task_id}")
+@router.get("/projects/{project_id}/tasks/{task_id}", response_model=TaskDetailResponse)
 def get_task(project_id: str, task_id: str, request: Request) -> dict[str, Any]:
     hub = _hub(request)
     store, _engine = _store_for(hub, project_id)
@@ -143,7 +165,7 @@ def get_task(project_id: str, task_id: str, request: Request) -> dict[str, Any]:
             "revisions": [r.to_dict() for r in revisions]}
 
 
-@router.put("/projects/{project_id}/tasks/{task_id}")
+@router.put("/projects/{project_id}/tasks/{task_id}", response_model=TaskCreateResponse)
 def update_task(project_id: str, task_id: str, req: TaskUpdateRequest,
                 request: Request) -> dict[str, Any]:
     hub = _hub(request)
@@ -162,7 +184,7 @@ def update_task(project_id: str, task_id: str, req: TaskUpdateRequest,
     return {"task": _summary(task), "revision": task.revision}
 
 
-@router.delete("/projects/{project_id}/tasks/{task_id}")
+@router.delete("/projects/{project_id}/tasks/{task_id}", response_model=OkResponse)
 def delete_task(project_id: str, task_id: str,
                 request: Request) -> dict[str, Any]:
     hub = _hub(request)
@@ -172,7 +194,7 @@ def delete_task(project_id: str, task_id: str,
     return {"ok": True}
 
 
-@router.post("/projects/{project_id}/tasks/{task_id}/move")
+@router.post("/projects/{project_id}/tasks/{task_id}/move", response_model=TaskMoveResponse)
 def move_task(project_id: str, task_id: str, req: TaskMoveRequest,
               request: Request) -> dict[str, Any]:
     """把任务移动到另一个文件夹（不生成版本，只改归属）。"""
@@ -187,7 +209,7 @@ def move_task(project_id: str, task_id: str, req: TaskMoveRequest,
 
 
 # ================================================================== 文件夹
-@router.get("/projects/{project_id}/task-folders")
+@router.get("/projects/{project_id}/task-folders", response_model=TaskFolderListResponse)
 def list_task_folders(project_id: str, request: Request) -> dict[str, Any]:
     hub = _hub(request)
     store, _engine = _store_for(hub, project_id)
@@ -198,7 +220,7 @@ def list_task_folders(project_id: str, request: Request) -> dict[str, Any]:
     }
 
 
-@router.post("/projects/{project_id}/task-folders")
+@router.post("/projects/{project_id}/task-folders", response_model=TaskFolderCreateResponse)
 def create_task_folder(project_id: str, req: TaskFolderCreateRequest,
                        request: Request) -> dict[str, Any]:
     hub = _hub(request)
@@ -210,7 +232,7 @@ def create_task_folder(project_id: str, req: TaskFolderCreateRequest,
     return {"folder": folder}
 
 
-@router.put("/projects/{project_id}/task-folders")
+@router.put("/projects/{project_id}/task-folders", response_model=TaskFolderRenameResponse)
 def rename_task_folder(project_id: str, req: TaskFolderRenameRequest,
                        request: Request) -> dict[str, Any]:
     hub = _hub(request)
@@ -222,7 +244,7 @@ def rename_task_folder(project_id: str, req: TaskFolderRenameRequest,
     return {"ok": True, "folder": result, "folders": store.folders()}
 
 
-@router.delete("/projects/{project_id}/task-folders")
+@router.delete("/projects/{project_id}/task-folders", response_model=TaskFolderDeleteResponse)
 def delete_task_folder(project_id: str, path: str, request: Request) -> dict[str, Any]:
     hub = _hub(request)
     store, _engine = _store_for(hub, project_id)
@@ -234,7 +256,7 @@ def delete_task_folder(project_id: str, path: str, request: Request) -> dict[str
 
 
 # ================================================================== 版本
-@router.get("/projects/{project_id}/tasks/{task_id}/revisions")
+@router.get("/projects/{project_id}/tasks/{task_id}/revisions", response_model=TaskRevisionsResponse)
 def list_revisions(project_id: str, task_id: str,
                    request: Request) -> dict[str, Any]:
     hub = _hub(request)
@@ -245,7 +267,7 @@ def list_revisions(project_id: str, task_id: str,
             "revisions": [r.to_dict() for r in revisions]}
 
 
-@router.post("/projects/{project_id}/tasks/{task_id}/revisions/{revision}/restore")
+@router.post("/projects/{project_id}/tasks/{task_id}/revisions/{revision}/restore", response_model=TaskRestoreResponse)
 def restore_revision(project_id: str, task_id: str, revision: int,
                      request: Request) -> dict[str, Any]:
     """回滚 = 用旧版本内容生成一个新版本（历史仍可追溯）。"""
@@ -268,7 +290,7 @@ def restore_revision(project_id: str, task_id: str, revision: int,
 
 
 # ================================================================== 执行
-@router.post("/projects/{project_id}/tasks/{task_id}/run")
+@router.post("/projects/{project_id}/tasks/{task_id}/run", response_model=TaskRunResponse)
 def run_task(project_id: str, task_id: str, req: TaskRunRequest,
              request: Request) -> dict[str, Any]:
     """执行任务里的只读 SQL。
@@ -300,24 +322,16 @@ def run_task(project_id: str, task_id: str, req: TaskRunRequest,
                    "可运行的只有 SQL 任务",
         )
 
-    agent = getattr(engine, "_agent", None)
-    guard = getattr(agent, "_guard", None) or getattr(engine, "_guard", None)
-    adapters = getattr(engine, "_adapters", {}) or {}
-    cache = getattr(agent, "_cache", None)
-    if guard is None:
+    if not engine.status()["ready"]:
         raise HTTPException(status_code=503, detail="查询管线未就绪")
 
     try:
-        engine.connect()
         engine_id = req.source_id or task.source_id or engine.config.default_source
         source_id = engine.config.resolve_source(engine_id).source_id
-        adapter = adapters.get(source_id) or getattr(agent, "_adapter", None)
-        if adapter is None:
-            raise NL2SQLError(f"数据源不可用：{source_id}")
-
-        outcome = _execute_readonly(
-            engine, adapter, cache, guard, task.sql, source_id=source_id,
+        outcome = engine.execute_sql(
+            task.sql, source_id=source_id,
             question=f"任务：{task.name}",
+            notes=["任务执行（只读 SQL，未经语义层校验，口径未验证）"],
         )
     except NL2SQLError as exc:
         outcome = QueryOutcome(status="error", question=f"任务：{task.name}",
@@ -360,7 +374,7 @@ def _start_workflow(store: TaskStore, engine: Any, task,
     }
 
 
-@router.post("/projects/{project_id}/tasks/{task_id}/workflow/run")
+@router.post("/projects/{project_id}/tasks/{task_id}/workflow/run", response_model=WorkflowStartResponse)
 def run_workflow(project_id: str, task_id: str,
                  request: Request) -> dict[str, Any]:
     """手动触发一次工作流：创建实例后立刻返回，前端轮询实例状态。"""
@@ -370,7 +384,7 @@ def run_workflow(project_id: str, task_id: str,
     return _start_workflow(store, engine, task, "manual")
 
 
-@router.post("/projects/{project_id}/tasks/{task_id}/runs/{run_id}/rerun")
+@router.post("/projects/{project_id}/tasks/{task_id}/runs/{run_id}/rerun", response_model=WorkflowStartResponse)
 def rerun_workflow(project_id: str, task_id: str, run_id: str,
                    request: Request) -> dict[str, Any]:
     hub = _hub(request)
@@ -382,7 +396,7 @@ def rerun_workflow(project_id: str, task_id: str, run_id: str,
     return _start_workflow(store, engine, task, "rerun")
 
 
-@router.get("/projects/{project_id}/tasks/{task_id}/runs")
+@router.get("/projects/{project_id}/tasks/{task_id}/runs", response_model=WorkflowRunsResponse)
 def list_workflow_runs(project_id: str, task_id: str, request: Request,
                        limit: int = 20) -> dict[str, Any]:
     hub = _hub(request)
@@ -398,7 +412,7 @@ def list_workflow_runs(project_id: str, task_id: str, request: Request,
     }
 
 
-@router.get("/projects/{project_id}/tasks/{task_id}/runs/{run_id}")
+@router.get("/projects/{project_id}/tasks/{task_id}/runs/{run_id}", response_model=WorkflowRunDetailResponse)
 def get_workflow_run(project_id: str, task_id: str, run_id: str,
                      request: Request) -> dict[str, Any]:
     hub = _hub(request)
@@ -410,7 +424,7 @@ def get_workflow_run(project_id: str, task_id: str, run_id: str,
     return {"run": run, "task": _summary(store.get(task_id) or task)}
 
 
-@router.get("/projects/{project_id}/tasks/{task_id}/schedule")
+@router.get("/projects/{project_id}/tasks/{task_id}/schedule", response_model=WorkflowScheduleResponse)
 def get_workflow_schedule(project_id: str, task_id: str,
                           request: Request) -> dict[str, Any]:
     hub = _hub(request)
@@ -435,7 +449,7 @@ def get_workflow_schedule(project_id: str, task_id: str,
     }
 
 
-@router.put("/projects/{project_id}/tasks/{task_id}/schedule")
+@router.put("/projects/{project_id}/tasks/{task_id}/schedule", response_model=WorkflowScheduleResponse)
 def update_workflow_schedule(project_id: str, task_id: str,
                              req: WorkflowScheduleUpdate,
                              request: Request) -> dict[str, Any]:
@@ -553,7 +567,7 @@ def _write_target(hub: ProjectHub, project_id: str, source_id: str,
     )
 
 
-@router.post("/projects/{project_id}/tasks/{task_id}/write/dry-run")
+@router.post("/projects/{project_id}/tasks/{task_id}/write/dry-run", response_model=WriteDryRunResponse)
 def write_dry_run(project_id: str, task_id: str, req: WriteDryRunRequest,
                   request: Request) -> dict[str, Any]:
     """预演写入：事务里真执行一次、统计影响行数、取前后样本，然后回滚。"""
@@ -619,7 +633,7 @@ def write_dry_run(project_id: str, task_id: str, req: WriteDryRunRequest,
     }
 
 
-@router.post("/projects/{project_id}/tasks/{task_id}/write/commit")
+@router.post("/projects/{project_id}/tasks/{task_id}/write/commit", response_model=WriteCommitResponse)
 def write_commit(project_id: str, task_id: str, req: WriteCommitRequest,
                  request: Request) -> dict[str, Any]:
     """凭预演凭据提交。提交前复核 revision、SQL 与行数上限，全部一致才落库。"""
@@ -688,7 +702,7 @@ def write_commit(project_id: str, task_id: str, req: WriteCommitRequest,
     }
 
 
-@router.get("/projects/{project_id}/write-audit")
+@router.get("/projects/{project_id}/write-audit", response_model=WriteAuditListResponse)
 def list_write_audit(project_id: str, request: Request,
                      limit: int = 50) -> dict[str, Any]:
     hub = _hub(request)
@@ -731,7 +745,7 @@ def _sync_audit(store: TaskStore, task: Any, config: dict[str, Any],
     )
 
 
-@router.post("/projects/{project_id}/tasks/{task_id}/sync/preview")
+@router.post("/projects/{project_id}/tasks/{task_id}/sync/preview", response_model=SyncPreviewResponse)
 def sync_preview(project_id: str, task_id: str,
                  request: Request) -> dict[str, Any]:
     """预演同步：只读源表、读取目标表现状，不写任何数据。"""
@@ -788,7 +802,7 @@ def sync_preview(project_id: str, task_id: str,
     }
 
 
-@router.post("/projects/{project_id}/tasks/{task_id}/sync/commit")
+@router.post("/projects/{project_id}/tasks/{task_id}/sync/commit", response_model=SyncCommitResponse)
 def sync_commit(project_id: str, task_id: str, req: SyncCommitRequest,
                 request: Request) -> dict[str, Any]:
     """凭预演凭据提交：重读源表核对后，在目标 SQLite 单事务里写入。"""
@@ -858,7 +872,7 @@ def sync_commit(project_id: str, task_id: str, req: SyncCommitRequest,
     }
 
 
-@router.get("/projects/{project_id}/tasks/{task_id}/sync/info")
+@router.get("/projects/{project_id}/tasks/{task_id}/sync/info", response_model=SyncInfoResponse)
 def sync_info(project_id: str, task_id: str, request: Request,
               limit: int = 50) -> dict[str, Any]:
     hub = _hub(request)

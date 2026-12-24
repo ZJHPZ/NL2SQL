@@ -22,8 +22,6 @@ from typing import Any
 
 from nl2sql.contracts.source import QueryResult, TableMeta
 
-from .task_exec import _pipeline
-
 _NUMERIC_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
 _IDENT_OK_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$")
 _TARGET_ADAPTERS = ("sqlite", "mysql")
@@ -138,8 +136,8 @@ def _sql_literal(value: str) -> str:
 
 
 def _adapter(engine: Any, source_id: str) -> Any:
-    _, adapters, _, _ = _pipeline(engine)
-    adapter = adapters.get(source_id)
+    components = engine.components()
+    adapter = components.adapters.get(source_id)
     if adapter is None:
         raise SyncError(
             f"源数据源不可用：{source_id}", rule="source_unavailable")

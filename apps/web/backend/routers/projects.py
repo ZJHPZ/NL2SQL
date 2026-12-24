@@ -36,9 +36,18 @@ from ..projects import (
 )
 from ..schemas import (
     DriverDownloadRequest,
+    JdbcDownloadResponse,
+    JdbcDriversResponse,
+    OkResponse,
     ProjectCreateRequest,
+    ProjectDetail,
+    ProjectListResponse,
     ProjectUpdateRequest,
+    SnapshotRefreshResponse,
+    SourceOut,
     SourceRequest,
+    SourceTablesResponse,
+    SourceTestResponse,
 )
 from nl2sql.errors import NL2SQLError
 
@@ -156,7 +165,7 @@ def _generate_project_id(hub: ProjectHub, name: str) -> str:
 
 
 # ================================================================== 项目
-@router.get("/projects")
+@router.get("/projects", response_model=ProjectListResponse)
 def list_projects(request: Request) -> dict[str, Any]:
     hub = _hub(request)
     projects = []
@@ -176,7 +185,7 @@ def list_projects(request: Request) -> dict[str, Any]:
     return {"default_project_id": DEFAULT_PROJECT_ID, "projects": projects}
 
 
-@router.post("/projects")
+@router.post("/projects", response_model=ProjectDetail)
 def create_project(req: ProjectCreateRequest, request: Request) -> dict[str, Any]:
     hub = _hub(request)
     name = req.name.strip()
@@ -192,13 +201,13 @@ def create_project(req: ProjectCreateRequest, request: Request) -> dict[str, Any
     return _detail(hub, meta)
 
 
-@router.get("/projects/{project_id}")
+@router.get("/projects/{project_id}", response_model=ProjectDetail)
 def get_project(project_id: str, request: Request) -> dict[str, Any]:
     hub = _hub(request)
     return _detail(hub, _require_project(hub, project_id))
 
 
-@router.put("/projects/{project_id}")
+@router.put("/projects/{project_id}", response_model=ProjectDetail)
 def update_project(project_id: str, req: ProjectUpdateRequest,
                    request: Request) -> dict[str, Any]:
     hub = _hub(request)
@@ -216,7 +225,7 @@ def update_project(project_id: str, req: ProjectUpdateRequest,
     return _detail(hub, hub.store.get(project_id) or {})
 
 
-@router.delete("/projects/{project_id}")
+@router.delete("/projects/{project_id}", response_model=OkResponse)
 def delete_project(project_id: str, request: Request) -> dict[str, Any]:
     hub = _hub(request)
     if project_id == DEFAULT_PROJECT_ID:
@@ -230,7 +239,7 @@ def delete_project(project_id: str, request: Request) -> dict[str, Any]:
 
 
 # ================================================================== 数据源
-@router.post("/projects/{project_id}/sources")
+@router.post("/projects/{project_id}/sources", response_model=SourceOut)
 def upsert_source(project_id: str, req: SourceRequest,
                   request: Request) -> dict[str, Any]:
     hub = _hub(request)
@@ -256,7 +265,7 @@ def upsert_source(project_id: str, req: SourceRequest,
     return _source_out(hub, project_id, saved)
 
 
-@router.delete("/projects/{project_id}/sources/{source_id}")
+@router.delete("/projects/{project_id}/sources/{source_id}", response_model=OkResponse)
 def delete_source(project_id: str, source_id: str,
                   request: Request) -> dict[str, Any]:
     hub = _hub(request)
@@ -270,7 +279,7 @@ def delete_source(project_id: str, source_id: str,
     return {"ok": True}
 
 
-@router.post("/projects/{project_id}/sources/test")
+@router.post("/projects/{project_id}/sources/test", response_model=SourceTestResponse)
 def test_source(project_id: str, req: SourceRequest,
                 request: Request) -> dict[str, Any]:
     """测试连接：**永远 200**，失败给可读原因（连接失败是业务结果）。"""
@@ -321,7 +330,7 @@ def test_source(project_id: str, req: SourceRequest,
             pass
 
 
-@router.get("/projects/{project_id}/sources/{source_id}/tables")
+@router.get("/projects/{project_id}/sources/{source_id}/tables", response_model=SourceTablesResponse)
 def source_tables(project_id: str, source_id: str,
                   request: Request) -> dict[str, Any]:
     hub = _hub(request)
@@ -351,7 +360,7 @@ def source_tables(project_id: str, source_id: str,
             "truncated": len(payload) >= 100}
 
 
-@router.post("/projects/{project_id}/sources/{source_id}/snapshot")
+@router.post("/projects/{project_id}/sources/{source_id}/snapshot", response_model=SnapshotRefreshResponse)
 def refresh_source_snapshot(project_id: str, source_id: str,
                             request: Request) -> dict[str, Any]:
     hub = _hub(request)
@@ -365,7 +374,7 @@ def refresh_source_snapshot(project_id: str, source_id: str,
 
 
 # ================================================================== JDBC 驱动
-@router.get("/jdbc/drivers")
+@router.get("/jdbc/drivers", response_model=JdbcDriversResponse)
 def list_jdbc_drivers() -> dict[str, Any]:
     try:
         from nl2sql.sources import drivers as drv
@@ -378,7 +387,7 @@ def list_jdbc_drivers() -> dict[str, Any]:
     return {"drivers": statuses}
 
 
-@router.post("/jdbc/drivers/download")
+@router.post("/jdbc/drivers/download", response_model=JdbcDownloadResponse)
 def download_jdbc_driver(req: DriverDownloadRequest) -> dict[str, Any]:
     try:
         from nl2sql.sources import drivers as drv

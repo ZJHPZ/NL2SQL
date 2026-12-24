@@ -1,0 +1,105 @@
+name: CI
+
+# 阶段 0 验收（T0-2）：
+# - 后端与前端各一个 job，任何一个红了 PR 不得合入；
+# - Python 侧只跑"离线核心集"（-m "not external"）：真模型 / MySQL / JDBC / PG
+#   需要外部服务或凭据，放在本地或专门的集成环境跑；
+# - 前端侧原来没有任何机械门禁（tsc 靠人肉跑），这里补上。
+# - 阶段 1（T1-4）新增 contracts job：OpenAPI → api-types.ts 的生成物必须是最新的，
+#   且前端能在不改代码的情况下编译通过；这堵住"后端改了 schema 忘了重新生成"。
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python:
+    name: Python 核心（3.12 / 离线集）
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: 安装依赖
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[web,dev,semantic,agent]"
+
+      - name: 版本号一致
+        run: python scripts/check_version.py
+
+      - name: 分层检查
+        run: python scripts/check_layers.py
+
+      - name: 契约盘点
+        run: python scripts/contracts_report.py
+
+      - name: 离线测试集
+        run: python -m pytest tests -m "not external" -q
+
+  frontend:
+    name: 前端（Node 20 / tsc + build）
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: apps/web/frontend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: apps/web/frontend/package-lock.json
+
+      - name: 安装依赖
+        run: npm ci
+
+      - name: 类型检查
+        run: npx tsc --noEmit
+
+      - name: 生产构建
+        run: npm run build
+
+  contracts:
+    name: 接口契约（OpenAPI → TS 生成物一致）
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: apps/web/frontend/package-lock.json
+
+      - name: 安装后端依赖
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[web,dev,semantic,agent]"
+
+      - name: 生成物必须是最新的
+        run: python scripts/gen_api_types.py --check
+
+      - name: 前端能编译生成物
+        working-directory: apps/web/frontend
+        run: |
+          npm ci
+          npx tsc --noEmit

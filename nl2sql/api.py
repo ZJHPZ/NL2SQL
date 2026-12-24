@@ -17,11 +17,12 @@ from typing import Any, Callable
 
 from . import __version__
 from .config import NL2SQLConfig
+from .contracts.components import EngineComponents
 from .contracts.knowledge import KnowledgeEntry, RetrievalHit
 from .contracts.pipeline import QueryOutcome
 from .contracts.source import QueryResult, TableMeta
 from .contracts.storage import StorageBundle
-from .errors import ConfigError
+from .errors import ConfigError, QueryTimeoutError
 from .registry import Registry
 
 
@@ -1048,6 +1049,213 @@ class NL2SQL:
         payload["runtime"] = self.runtime_name
         return payload
 
+    # ------------------------------------------------------------ 壳层接口
+    def components(self) -> EngineComponents:
+        """返回已装配组件的**只读视图**，替代壳层对私有属性的穿透。
+
+        壳层需要 guard 执行手写 SQL / 任务、需要只读适配器做同步预演，
+        这些都是合理需求；不合理的只是 `engine._agent._guard` 这种摸私有链。
+        本方法把这条路径收成公开契约（`contracts/components.py`）。
+        """
+        self.connect()
+        return EngineComponents(
+            guard=self._guard,
+            cache=self._cache,
+            adapters=dict(self._adapters),
+            catalog=self._catalog,
+            knowledge=self._knowledge,
+            agent=self._agent,
+            runtime=self._runtime,
+            task_store=self.task_store,
+            tools=self.tools,
+        )
+
+    def status(self) -> dict[str, Any]:
+        """门面自述：是否就绪、规划器/执行器、装配期的降级与跳过。
+
+        壳层用它决定"能不能接查询"（替代 `engine._agent is None` 这类判断）。
+        """
+        self.connect()
+        try:
+            default_source = self.config.resolve_source(None).source_id
+        except Exception:  # noqa: BLE001 - 没有数据源时也要能自述
+            default_source = ""
+        return {
+            "ready": self._agent is not None and self._guard is not None,
+            "planner_mode": self.planner_mode,
+            "runtime": self.runtime_describe(),
+            "runtime_note": self.runtime_note,
+            "sources": self.sources(),
+            "default_source": default_source,
+            "task_store": self.task_store is not None,
+            "tool_skipped": list(self.tool_skipped),
+            "plugin_errors": list(self.plugin_errors),
+        }
+
+    def execute_sql(
+        self,
+        sql: str,
+        *,
+        source_id: str | None = None,
+        question: str = "（手写 SQL）",
+        notes: list[str] | None = None,
+    ) -> QueryOutcome:
+        """执行一段**只读** SQL（手写 SQL、任务 SQL、工作流步骤共用这一条路径）。
+
+        为什么放在门面而不是壳层：守门、LIMIT、截断判定、缓存写入是**同一套**
+        规则，壳层各写一遍就会漂移（此前 `/api/execute` 与 `task_exec` 就是
+        两份几乎逐行重复的实现）。这里保留"不抛异常、失败进 QueryOutcome"
+        的约定，壳层只负责渲染。
+        """
+        import time
+
+        self.connect()
+        if self._agent is None or self._guard is None:
+            raise ConfigError("查询管线未就绪：缺少 SQL 守门组件")
+
+        sid = self.config.resolve_source(source_id).source_id
+        max_rows = self.config.safety.max_rows
+        t0 = time.perf_counter()
+
+        # SQL 级 LIMIT 取展示上限 + 1：适配器要能读到"多出的那一行"才判断得出
+        # 截断（详见 sources/sqlite.py::execute 的约定说明）。
+        decision = self._guard.check(sql, limit=max_rows + 1)
+        if not decision.allowed:
+            return QueryOutcome(
+                status="blocked",
+                question=question,
+                source_id=sid,
+                sql=sql,
+                error_code="BLOCKED",
+                message=decision.message or "SQL 被安全策略拒绝",
+                suggestions=[decision.suggestion] if decision.suggestion else [],
+                notes=[f"命中规则：{decision.rule}"],
+                elapsed_ms=int((time.perf_counter() - t0) * 1000),
+            )
+
+        adapter = self._adapters.get(sid)
+        if adapter is None:
+            return QueryOutcome(
+                status="error", question=question, source_id=sid, sql=sql,
+                error_code="NO_ADAPTER", message=f"数据源未装配：{sid}",
+                suggestions=["检查项目的数据源配置后重试"],
+                elapsed_ms=int((time.perf_counter() - t0) * 1000),
+            )
+
+        try:
+            result = adapter.execute(
+                decision.sql,
+                # 传**展示上限**：适配器内部自己取 N+1 行判断截断。
+                limit=max_rows,
+                timeout_s=self.config.safety.timeout_s,
+            )
+        except QueryTimeoutError as e:
+            return QueryOutcome(
+                status="timeout",
+                question=question,
+                source_id=sid,
+                sql=decision.sql,
+                error_code="TIMEOUT",
+                message=f"查询超时：{e}",
+                elapsed_ms=int((time.perf_counter() - t0) * 1000),
+            )
+        except Exception as e:  # noqa: BLE001 - 转成可展示的反馈
+            return QueryOutcome(
+                status="error",
+                question=question,
+                source_id=sid,
+                sql=decision.sql,
+                error_code=type(e).__name__,
+                message=f"执行失败：{e}",
+                suggestions=["检查字段名与语法，或先在数据库客户端验证该查询"],
+                elapsed_ms=int((time.perf_counter() - t0) * 1000),
+            )
+
+        result.source_id = sid
+        result.sql = decision.sql
+        outcome = QueryOutcome(
+            status="truncated" if result.truncated else (
+                "empty" if result.row_count == 0 else "ok"),
+            question=question,
+            source_id=sid,
+            sql=decision.sql,
+            result=result,
+            notes=notes if notes is not None
+            else ["手写 SQL 执行（未经语义层校验，口径未验证）"],
+            suggestions=(["结果被截断，可缩小范围或加 LIMIT"]
+                         if result.truncated else []),
+            elapsed_ms=int((time.perf_counter() - t0) * 1000),
+        )
+        # 手写/任务 SQL 的结果也缓存：重跑同一段 SQL 不必再打数据库。
+        # 缓存失败不影响返回——缓存只是优化，不参与正确性判断。
+        if self._cache is not None and not result.truncated:
+            try:
+                self._cache.store_sql(sid, decision.sql, result)
+            except Exception:  # noqa: BLE001
+                pass
+        return outcome
+
+    def run_task_sql(self, sql: str, *, source_id: str = "",
+                     question: str = "") -> dict[str, Any]:
+        """任务/工作流步骤的 SQL 执行：把 QueryOutcome 压成调度器要的四元组。
+
+        返回 `{"status": "ok"|"error", "rows": int, "error": str, "elapsed_ms": int}`。
+        调度器只关心成败与行数，不需要完整结果表（避免把大结果留在内存里）。
+        """
+        import time
+
+        t0 = time.perf_counter()
+        try:
+            outcome = self.execute_sql(
+                sql,
+                source_id=source_id or None,
+                question=question or "（任务 SQL）",
+                notes=["任务执行（只读 SQL，未经语义层校验，口径未验证）"],
+            )
+        except Exception as e:  # noqa: BLE001 - 任务失败要变成结构化结果
+            return {
+                "status": "error",
+                "rows": 0,
+                "error": f"{type(e).__name__}: {e}",
+                "elapsed_ms": int((time.perf_counter() - t0) * 1000),
+            }
+        ok = outcome.status in ("ok", "empty", "truncated")
+        return {
+            "status": "ok" if ok else "error",
+            "rows": outcome.result.row_count if outcome.result is not None else 0,
+            "error": "" if ok else (outcome.message or outcome.status),
+            "elapsed_ms": int((time.perf_counter() - t0) * 1000),
+        }
+
+    def cache_stats(self) -> dict[str, Any]:
+        """结果缓存的运行统计（命中率、条数等）；未启用时返回空 dict。"""
+        self.connect()
+        return self._cache.stats() if self._cache is not None else {}
+
+    def invalidate_cache(self, source_id: str | None = None) -> int:
+        """手动刷新某数据源的缓存，返回清掉的条数。"""
+        self.connect()
+        if self._cache is None:
+            return 0
+        sid = self.config.resolve_source(source_id).source_id
+        return int(self._cache.invalidate(sid))
+
+    def snapshot_info(self, source_id: str | None = None) -> dict[str, Any] | None:
+        """当前快照的元信息（指纹/采集时间/表数）；无快照返回 None。"""
+        self.connect()
+        if self._catalog is None:
+            return None
+        sid = self.config.resolve_source(source_id).source_id
+        meta = self._catalog.snapshot_meta(sid)
+        if meta is None:
+            return None
+        return {
+            "source_id": meta.source_id,
+            "fingerprint": meta.fingerprint,
+            "captured_at": meta.captured_at,
+            "table_count": meta.table_count,
+        }
+
     # ------------------------------------------------------------ 知识库
     def _require_knowledge(self) -> Any:
         self.connect()
@@ -1068,6 +1276,10 @@ class NL2SQL:
                        include_disabled: bool = False) -> list[KnowledgeEntry]:
         return self._require_knowledge().list(
             source_id=source_id, types=types, include_disabled=include_disabled)
+
+    def knowledge_get(self, key: str) -> KnowledgeEntry | None:
+        """按 key 取单条知识；不存在返回 None（壳层据此 404）。"""
+        return self._require_knowledge().get(key)
 
     def knowledge_set_enabled(self, key: str, enabled: bool) -> None:
         """停用/启用某条知识。怀疑它污染结果时可立即下线。"""

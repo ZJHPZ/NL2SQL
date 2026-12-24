@@ -47,6 +47,11 @@ namespaces = false
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+# tests/ 下的 script-style 验收脚本由 tests/test_suite.py 以子进程执行，
+# 不是被 pytest 直接收集的用例；依赖外部服务/凭据的脚本带 external 标记。
+markers = [
+    "external: 需要外部服务或凭据（真模型 / MySQL / JDBC / PostgreSQL），CI 用 -m 'not external' 跳过",
+]
 
 # ---------------------------------------------------------------------------
 # apps/ 不打包进核心分发物：三个壳各自独立构建。

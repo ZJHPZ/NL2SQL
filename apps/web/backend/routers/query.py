@@ -10,7 +10,6 @@ from __future__ import annotations
 import json
 import queue
 import threading
-import time
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -20,14 +19,17 @@ from nl2sql.contracts.pipeline import QueryOutcome
 
 from ..deps import get_engine
 from ..schemas import (
+    CacheRefreshResponse,
+    CacheStatsResponse,
+    DdlResponse,
     ExecuteRequest,
     QueryRequest,
     QueryResponse,
-    ResultPayload,
     SnapshotRequest,
+    SnapshotResponse,
     TableInfo,
 )
-from ..serializers import outcome_to_response, result_payload
+from ..serializers import outcome_to_response
 
 router = APIRouter(prefix="/api", tags=["query"])
 
@@ -47,7 +49,11 @@ def run_query(req: QueryRequest,
     return outcome_to_response(outcome, planner_mode=engine.planner_mode)
 
 
-@router.get("/query/stream")
+@router.get(
+    "/query/stream",
+    # SSE 不走 JSON 校验，但契约仍要写进 OpenAPI：前端据此知道该按事件流解析。
+    responses={200: {"content": {"text/event-stream": {"schema": {"type": "string"}}}}},
+)
 def query_stream(question: str, source_id: str | None = None,
                  session_id: str | None = None, now: str | None = None,
                  use_cache: bool = True,
@@ -137,72 +143,11 @@ def execute_sql(req: ExecuteRequest,
       * 但必须过 `guard`（只读 / 禁多语句 / 强制 LIMIT）
       * 结果同样可写缓存（按 SQL 文本指纹），因此重跑很快
     """
-    engine.connect()
-    if engine._agent is None:  # noqa: SLF001 - 壳层需要判断管线是否就绪
+    # 执行逻辑（守门 → LIMIT → 执行 → 截断判定 → 缓存）已下沉到门面
+    # `NL2SQL.execute_sql`：手写 SQL、任务 SQL、工作流步骤共用同一条路径。
+    if not engine.status()["ready"]:
         raise HTTPException(status_code=503, detail="查询管线未就绪")
-
-    guard = engine._agent._guard            # noqa: SLF001
-    adapter = engine._agent._adapter        # noqa: SLF001
-    cache = engine._agent._cache            # noqa: SLF001
-
-    t0 = time.perf_counter()
-    # SQL 级 LIMIT 取展示上限 + 1：适配器要能读到"多出的那一行"才判断得出截断。
-    # 详见 nl2sql/sources/sqlite.py::execute 的约定说明。
-    decision = guard.check(req.sql, limit=engine.config.safety.max_rows + 1)
-    if not decision.allowed:
-        return outcome_to_response(QueryOutcome(
-            status="blocked",
-            question="（手写 SQL）",
-            source_id=engine.config.resolve_source(req.source_id).source_id,
-            sql=req.sql,
-            error_code="BLOCKED",
-            message=decision.message or "SQL 被安全策略拒绝",
-            suggestions=[decision.suggestion] if decision.suggestion else [],
-            notes=[f"命中规则：{decision.rule}"],
-        ), planner_mode="manual")
-
-    source_id = engine.config.resolve_source(req.source_id).source_id
-    try:
-        result = adapter.execute(
-            decision.sql,
-            # 传**展示上限**：适配器内部自己去取 N+1 行判断截断。
-            # 这里多传 1 会让它以为展示上限是 1001，于是返回 1001 行。
-            limit=engine.config.safety.max_rows,
-            timeout_s=engine.config.safety.timeout_s,
-        )
-    except Exception as e:  # noqa: BLE001 - 转成可展示的反馈
-        elapsed = int((time.perf_counter() - t0) * 1000)
-        return outcome_to_response(QueryOutcome(
-            status="error",
-            question="（手写 SQL）",
-            source_id=source_id,
-            sql=decision.sql,
-            error_code=type(e).__name__,
-            message=f"执行失败：{e}",
-            suggestions=["检查字段名与语法，或先在数据库客户端验证该查询"],
-            elapsed_ms=elapsed,
-        ), planner_mode="manual")
-
-    result.source_id = source_id
-    result.sql = decision.sql
-    outcome = QueryOutcome(
-        status="truncated" if result.truncated else (
-            "empty" if result.row_count == 0 else "ok"),
-        question="（手写 SQL）",
-        source_id=source_id,
-        sql=decision.sql,
-        result=result,
-        notes=["手写 SQL 执行（未经语义层校验，口径未验证）"],
-        suggestions=(["结果被截断，可缩小范围或加 LIMIT"] if result.truncated else []),
-        elapsed_ms=int((time.perf_counter() - t0) * 1000),
-    )
-    # 手写 SQL 的结果也缓存：重跑同一段 SQL 不必再打数据库。
-    # 缓存失败不影响返回——缓存只是优化，不参与正确性判断。
-    if cache is not None and not result.truncated:
-        try:
-            cache.store_sql(source_id, decision.sql, result)
-        except Exception:  # noqa: BLE001
-            pass
+    outcome = engine.execute_sql(req.sql, source_id=req.source_id)
     return outcome_to_response(outcome, planner_mode="manual")
 
 
@@ -234,14 +179,14 @@ def list_tables(source_id: str | None = None,
     return out
 
 
-@router.get("/ddl")
+@router.get("/ddl", response_model=DdlResponse)
 def get_ddl(source_id: str | None = None, max_tables: int = 20,
             engine: Any = Depends(get_engine)) -> dict[str, str]:
     """渲染受限的精简 DDL，便于用户核对语义层与实际库表是否一致。"""
     return {"ddl": engine.ddl(source_id, max_tables=max_tables)}
 
 
-@router.post("/snapshot")
+@router.post("/snapshot", response_model=SnapshotResponse)
 def refresh_snapshot(req: SnapshotRequest,
                      engine: Any = Depends(get_engine)) -> dict[str, Any]:
     meta = engine.refresh_snapshot(req.source_id, force=req.force)
@@ -253,18 +198,12 @@ def refresh_snapshot(req: SnapshotRequest,
     }
 
 
-@router.get("/cache")
+@router.get("/cache", response_model=CacheStatsResponse)
 def cache_stats(engine: Any = Depends(get_engine)) -> dict[str, Any]:
-    engine.connect()
-    cache = engine._cache  # noqa: SLF001
-    return cache.stats() if cache is not None else {}
+    return engine.cache_stats()
 
 
-@router.post("/cache/refresh")
+@router.post("/cache/refresh", response_model=CacheRefreshResponse)
 def cache_refresh(engine: Any = Depends(get_engine)) -> dict[str, Any]:
     """手动刷新结果缓存（对应 TTL 之外的"我现在就要最新数据"）。"""
-    engine.connect()
-    cache = engine._cache  # noqa: SLF001
-    removed = cache.invalidate(engine.config.resolve_source().source_id) \
-        if cache is not None else 0
-    return {"removed": removed}
+    return {"removed": engine.invalidate_cache()}

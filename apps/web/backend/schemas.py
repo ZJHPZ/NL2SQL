@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 def _must_not_be_blank(v: str) -> str:
@@ -358,3 +358,435 @@ class SyncCommitRequest(BaseModel):
 
     preview_id: str = Field(..., min_length=1, max_length=64)
     confirm: bool = Field(default=False, description="必须显式确认才提交")
+
+
+# --------------------------------------------------- 响应模型（阶段 1 T1-3）
+# 原则：**每个路由的响应形状在这里显式声明**，OpenAPI 才有可生成的类型；
+# 但只覆盖顶层契约字段，实现细节键交给 extra="allow" 兜住——
+# 契约的价值是"前端能生成类型"，不是把内部字段结构钉死。
+# 不确定类型的字段用 `Any`：宁可弱类型，也不要写出会 500 的强类型。
+class ApiModel(BaseModel):
+    """统一响应基类：显式字段 + 允许额外字段。"""
+
+    model_config = ConfigDict(extra="allow")
+
+
+# ---------------------------------------------------------------- 查询 / 缓存
+class HealthResponse(ApiModel):
+    ok: bool
+    planner_mode: str = ""
+    startup_warnings: list[str] = Field(default_factory=list)
+    connection: dict[str, Any] | None = None
+
+
+class DdlResponse(ApiModel):
+    ddl: str
+
+
+class SnapshotResponse(ApiModel):
+    source_id: str = ""
+    fingerprint: str = ""
+    captured_at: str = ""
+    table_count: int = 0
+
+
+class CacheStatsResponse(ApiModel):
+    entries: int = 0
+    rows_total: int = 0
+    by_source: dict[str, int] = Field(default_factory=dict)
+
+
+class CacheRefreshResponse(ApiModel):
+    removed: int = 0
+
+
+# -------------------------------------------------------------------- 知识库
+class KnowledgeDeleteResponse(ApiModel):
+    deleted: str
+
+
+class KnowledgeHistoryItem(ApiModel):
+    key: str
+    version: int = 0
+    title: str = ""
+    body: str = ""
+    changed_at: str = ""
+    changed_by: str = ""
+    note: str = ""
+
+
+class KnowledgeFewShotItem(ApiModel):
+    question: str
+    sql: str
+
+
+class KnowledgeReindexResponse(ApiModel):
+    indexed: int = 0
+
+
+class KnowledgeTestResponse(ApiModel):
+    hits: list[KnowledgeHit] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------- 管理 / 配置
+class ToolToggleResponse(ApiModel):
+    ok: bool = True
+    name: str = ""
+    enabled: bool = False
+    disabled: list[str] = Field(default_factory=list)
+    warning: str = ""
+    restart_required: bool = False
+    note: str = ""
+
+
+class PluginToggleResponse(ApiModel):
+    ok: bool = True
+    name: str = ""
+    enabled: bool = False
+    plugins_enabled: list[str] = Field(default_factory=list)
+    warning: str = ""
+    note: str = ""
+
+
+class ToolsResponse(ApiModel):
+    tools: list[dict[str, Any]] = Field(default_factory=list)
+    plugins: list[dict[str, Any]] = Field(default_factory=list)
+    plugins_available: list[dict[str, Any]] = Field(default_factory=list)
+    plugins_enabled: list[str] = Field(default_factory=list)
+    plugins_allow_all: bool = False
+    plugin_errors: list[str] = Field(default_factory=list)
+    skills: list[dict[str, Any]] = Field(default_factory=list)
+    skill_report: dict[str, Any] = Field(default_factory=dict)
+    capabilities: list[dict[str, Any]] = Field(default_factory=list)
+    disabled_tools: list[str] = Field(default_factory=list)
+    safety: dict[str, Any] = Field(default_factory=dict)
+    loop: dict[str, Any] = Field(default_factory=dict)
+    planner_mode: str = ""
+    version: str = ""
+
+
+class StatsResponse(ApiModel):
+    total: int = 0
+    by_status: dict[str, int] = Field(default_factory=dict)
+    success: int = 0
+    clarify: int = 0
+    failure: int = 0
+    success_rate: float = 0.0
+    failure_rate: float = 0.0
+    cached: int = 0
+    cached_rate: float = 0.0
+    latency_ms: dict[str, float] = Field(default_factory=dict)
+    tools: dict[str, Any] = Field(default_factory=dict)
+    recent_failures: list[dict[str, Any]] = Field(default_factory=list)
+    planner_mode: str = ""
+
+
+class ConfigTextResponse(ApiModel):
+    path: str = ""
+    exists: bool = False
+    text: str = ""
+
+
+class CapabilitiesUpdateResponse(ApiModel):
+    ok: bool = True
+    capabilities: list[str] = Field(default_factory=list)
+    notice: str = ""
+    reload_required: bool = True
+    reload_reason: str = ""
+
+
+class LoopUpdateResponse(ApiModel):
+    ok: bool = True
+    loop: dict[str, Any] = Field(default_factory=dict)
+    restart_required: bool = False
+
+
+class ConfigWriteResponse(ApiModel):
+    ok: bool = True
+    path: str = ""
+    applied: dict[str, Any] = Field(default_factory=dict)
+    restart_required: bool = False
+    note: str = ""
+
+
+class ReloadResponse(ApiModel):
+    ok: bool = True
+    applied: dict[str, Any] = Field(default_factory=dict)
+    tools: Any = None
+    plugin_errors: list[str] = Field(default_factory=list)
+    note: str = ""
+
+
+# ---------------------------------------------------------------------- 项目
+class SourceOut(ApiModel):
+    source_id: str
+    adapter: str = ""
+    label: str = ""
+    path: str = ""
+    host: str = ""
+    port: int = 0
+    user: str = ""
+    database: str = ""
+    has_password: bool = False
+    driver_class: str = ""
+    jdbc_url: str = ""
+    jar_paths: list[str] = Field(default_factory=list)
+
+
+class ProjectDetail(ApiModel):
+    id: str
+    name: str = ""
+    description: str = ""
+    semantic: str = "none"
+    metrics_path: str = ""
+    sources: list[SourceOut] = Field(default_factory=list)
+    data_write: dict[str, Any] = Field(default_factory=dict)
+    created_at: str = ""
+    updated_at: str = ""
+    is_default: bool = False
+    engine_ready: bool = False
+    engine_error: str = ""
+    warnings: list[str] = Field(default_factory=list)
+    task_count: int = 0
+    tasks_enabled: bool = False
+
+
+class ProjectListItem(ApiModel):
+    id: str
+    name: str = ""
+    description: str = ""
+    semantic: str = "none"
+    metrics_path: str = ""
+    sources: list[str] = Field(default_factory=list)
+    is_default: bool = False
+    task_count: int = 0
+    tasks_enabled: bool = False
+
+
+class ProjectListResponse(ApiModel):
+    default_project_id: str
+    projects: list[ProjectListItem] = Field(default_factory=list)
+
+
+class OkResponse(ApiModel):
+    ok: bool = True
+
+
+class SourceTestResponse(ApiModel):
+    ok: bool
+    message: str = ""
+    dialect: str = ""
+    elapsed_ms: int = 0
+    tables: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class SourceTablesResponse(ApiModel):
+    source_id: str
+    tables: list[dict[str, Any]] = Field(default_factory=list)
+    truncated: bool = False
+
+
+class SnapshotRefreshResponse(ApiModel):
+    table_count: int = 0
+    fingerprint: str = ""
+    warnings: list[str] = Field(default_factory=list)
+
+
+class JdbcDriversResponse(ApiModel):
+    drivers: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class JdbcDownloadResponse(ApiModel):
+    ok: bool = True
+    path: str = ""
+
+
+# ---------------------------------------------------------------------- 任务
+class TaskSummary(ApiModel):
+    task_id: str
+    project_id: str = ""
+    source_id: str = ""
+    folder: str = ""
+    kind: str = "sql"
+    name: str = ""
+    description: str = ""
+    sql: str = ""
+    revision: int = 0
+    enabled: bool = True
+    tags: list[str] = Field(default_factory=list)
+    created_by: str = ""
+    updated_by: str = ""
+    created_at: str = ""
+    updated_at: str = ""
+    last_run_at: str = ""
+    last_status: str = ""
+    sql_preview: str = ""
+    status: str = ""
+
+
+class TaskRevisionOut(ApiModel):
+    task_id: str
+    revision: int = 0
+    source_id: str = ""
+    name: str = ""
+    description: str = ""
+    sql: str = ""
+    note: str = ""
+    author: str = ""
+    is_ai: bool = False
+    created_at: str = ""
+
+
+class TaskListResponse(ApiModel):
+    project_id: str
+    tasks: list[TaskSummary] = Field(default_factory=list)
+    total: int = 0
+
+
+class TaskCreateResponse(ApiModel):
+    task: TaskSummary
+    revision: int = 0
+
+
+class TaskDetailResponse(ApiModel):
+    task: TaskSummary
+    revisions: list[TaskRevisionOut] = Field(default_factory=list)
+
+
+class TaskMoveResponse(ApiModel):
+    task: TaskSummary
+
+
+class TaskFolderListResponse(ApiModel):
+    project_id: str
+    folders: list[dict[str, Any]] = Field(default_factory=list)
+    defaults: list[str] = Field(default_factory=list)
+
+
+class TaskFolderCreateResponse(ApiModel):
+    folder: dict[str, Any] = Field(default_factory=dict)
+
+
+class TaskFolderRenameResponse(ApiModel):
+    ok: bool = True
+    folder: dict[str, Any] = Field(default_factory=dict)
+    folders: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class TaskFolderDeleteResponse(ApiModel):
+    ok: bool = True
+    removed: Any = None
+    folders: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class TaskRevisionsResponse(ApiModel):
+    task_id: str
+    current_revision: int = 0
+    revisions: list[TaskRevisionOut] = Field(default_factory=list)
+
+
+class TaskRestoreResponse(ApiModel):
+    task: TaskSummary
+    revision: int = 0
+    restored_from: int = 0
+
+
+class TaskRunResponse(QueryResponse):
+    """任务执行：查询结果 + 任务快照。"""
+
+    task: TaskSummary
+
+
+class WorkflowStartResponse(ApiModel):
+    status: str = "running"
+    run: dict[str, Any] = Field(default_factory=dict)
+    task: TaskSummary | None = None
+
+
+class WorkflowRunsResponse(ApiModel):
+    task_id: str
+    running: bool = False
+    running_run_id: str = ""
+    runs: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class WorkflowRunDetailResponse(ApiModel):
+    run: dict[str, Any] = Field(default_factory=dict)
+    task: TaskSummary | None = None
+
+
+class WorkflowScheduleResponse(ApiModel):
+    task_id: str
+    cron: str = ""
+    enabled: bool = False
+    next_run_at: str = ""
+    last_run_at: str = ""
+    running: bool = False
+    running_run_id: str = ""
+
+
+class WriteDryRunResponse(ApiModel):
+    status: str = ""
+    dry_run_id: str = ""
+    expires_at: str = ""
+    rows: Any = None
+    before: Any = None
+    after: Any = None
+    kind: str = ""
+    table: str = ""
+    sql: str = ""
+    audit_id: Any = None
+    task: TaskSummary | None = None
+    max_affected: Any = None
+
+
+class WriteCommitResponse(ApiModel):
+    status: str = ""
+    rows: Any = None
+    kind: str = ""
+    table: str = ""
+    before: Any = None
+    audit_id: Any = None
+    task: TaskSummary | None = None
+
+
+class WriteAuditListResponse(ApiModel):
+    project_id: str
+    audit: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class SyncPreviewResponse(ApiModel):
+    status: str = ""
+    preview_id: str = ""
+    expires_at: str = ""
+    rows: Any = None
+    columns: Any = None
+    sample: Any = None
+    source_id: str = ""
+    source_table: str = ""
+    target_table: str = ""
+    target_exists: bool = False
+    target_rows: Any = None
+    watermark_before: Any = None
+    watermark_after: Any = None
+    mode: str = ""
+    audit_id: Any = None
+    task: TaskSummary | None = None
+    max_affected: Any = None
+
+
+class SyncCommitResponse(ApiModel):
+    status: str = ""
+    rows: Any = None
+    target_rows: Any = None
+    target_table: str = ""
+    created_table: bool = False
+    watermark_after: Any = None
+    audit_id: Any = None
+    task: TaskSummary | None = None
+
+
+class SyncInfoResponse(ApiModel):
+    task_id: str
+    state: dict[str, Any] = Field(default_factory=dict)
+    events: list[dict[str, Any]] = Field(default_factory=list)
