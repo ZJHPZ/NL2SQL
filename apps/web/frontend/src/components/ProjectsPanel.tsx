@@ -12,6 +12,7 @@
  */
 import { useCallback, useEffect, useState } from 'react'
 import { api } from '../api'
+import { SemanticEditor } from './SemanticEditor'
 import type {
   DataWriteSettings,
   DriverInfo,
@@ -59,6 +60,28 @@ function summarizeSource(s: SourceOut): string {
   if (s.adapter === 'sqlite') return s.path || '（未设置数据库文件路径）'
   if (s.adapter === 'jdbc') return s.jdbc_url || '（未设置 JDBC URL）'
   return `${s.host || '?'}:${s.port || '?'}${s.database ? `/${s.database}` : ''}`
+}
+
+/** 把 ISO 时间戳（如 2026-12-25T09:45:06）转成人类可读的本地时间。 */
+function humanTime(raw?: string | null): string {
+  if (!raw) return ''
+  const d = new Date(raw)
+  if (Number.isNaN(d.getTime())) return raw
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ` +
+    `${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
+
+/** 把绝对路径收敛成「相对当前目录」的短路径；跨盘/无法相对时退回原样。 */
+function shortPath(raw?: string): string {
+  if (!raw) return ''
+  const abs = raw.replace(/\\/g, '/')
+  // 相对项目根（仓库根）显示：去掉盘符后，若含 /Desktop/… 之类仍太长就截断展示，
+  // 但复制仍用完整值。这里只做展示层收敛，不改变真实路径。
+  const parts = abs.split('/').filter(Boolean)
+  if (parts.length <= 3) return raw
+  // 保留最后 3 段（父目录 + 文件名），前面用 … 省略
+  return '…/' + parts.slice(-3).join('/')
 }
 
 /** 表预览：测试连接与「查看表」共用；最多渲染 20 张，避免 DOM 爆炸 */
@@ -738,7 +761,7 @@ export function ProjectsPanel({
               )}
               {!detail.is_default && (
                 <button
-                  className="btn btn-tiny"
+                  className="btn btn-danger btn-tiny"
                   disabled={projectBusy}
                   onClick={() => {
                     setConfirmDeleteProject(detail.id)
@@ -849,8 +872,8 @@ export function ProjectsPanel({
                   <span className="chip">任务 {detail.task_count ?? 0}</span>
                   <span className="chip">数据源 {sources.length}</span>
                   {detail.updated_at && (
-                    <span className="chip mono" title="最近更新时间">
-                      {detail.updated_at}
+                    <span className="chip mono" title={`最近更新：${detail.updated_at}`}>
+                      更新 {humanTime(detail.updated_at)}
                     </span>
                   )}
                 </div>
@@ -936,7 +959,7 @@ export function ProjectsPanel({
                       </>
                     ) : (
                       <button
-                        className="btn btn-ghost btn-tiny"
+                        className="btn btn-danger btn-tiny"
                         onClick={() => setConfirmDeleteSid(s.source_id)}
                       >
                         删除
@@ -944,9 +967,20 @@ export function ProjectsPanel({
                     )}
                   </div>
                   <div className="source-meta">
-                    <span className="mono" title="连接信息">
-                      {summarizeSource(s)}
+                    <span className="mono" title={summarizeSource(s)}>
+                      {s.adapter === 'sqlite'
+                        ? shortPath(s.path)
+                        : summarizeSource(s)}
                     </span>
+                    {s.adapter === 'sqlite' && s.path && (
+                      <button
+                        className="btn btn-ghost btn-tiny"
+                        title="复制完整路径"
+                        onClick={() => void navigator.clipboard?.writeText(s.path ?? '')}
+                      >
+                        复制路径
+                      </button>
+                    )}
                     {s.user && <span className="meta">用户 {s.user}</span>}
                     {s.adapter === 'jdbc' && s.driver_class && (
                       <span className="meta mono">{s.driver_class}</span>
@@ -968,6 +1002,18 @@ export function ProjectsPanel({
                 </div>
               ))}
             </div>
+
+            {/* -------------------------------------------------- 语义层 */}
+            {!detail.is_default && (
+              <SemanticEditor
+                projectId={detail.id}
+                hasSources={sources.length > 0}
+                onChanged={() => {
+                  void loadList()
+                  onProjectsChanged()
+                }}
+              />
+            )}
 
             {/* -------------------------------------------------- 受控写 */}
             {!detail.is_default && (

@@ -10,8 +10,10 @@
  * → 两栏内容（工作区 / 侧栏）。所有信息保留，只重排层级与留白。
  */
 import { useCallback, useEffect, useRef, useState } from 'react'
+import type { CSSProperties } from 'react'
 import {
   ArrowUpRight,
+  Bot,
   Database,
   FolderKanban,
   ListChecks,
@@ -45,6 +47,7 @@ import { ProjectSwitcher } from './components/ProjectSwitcher'
 import { ProjectsPanel } from './components/ProjectsPanel'
 import { TasksPanel } from './components/TasksPanel'
 import { AgentDock } from './components/AgentDock'
+import Splitter from './components/Splitter'
 
 type SideTab = 'history' | 'knowledge' | 'admin'
 
@@ -52,11 +55,12 @@ type SideTab = 'history' | 'knowledge' | 'admin'
  *  进入某个项目后才展开项目内的功能（概览、任务）——导航层级与真实心智一致：
  *  「先选项目，再干活」，而不是把所有功能一次性堆在侧栏。
  */
-type View = 'ask' | 'projects' | 'project' | 'tasks'
+type View = 'ask' | 'projects' | 'agent' | 'project' | 'tasks'
 
-const TOP_VIEWS: { id: 'ask' | 'projects'; label: string }[] = [
+const TOP_VIEWS: { id: 'ask' | 'projects' | 'agent'; label: string }[] = [
   { id: 'ask', label: '工作台' },
   { id: 'projects', label: '项目' },
+  { id: 'agent', label: '智能体与模型' },
 ]
 
 /** 进入项目后、侧栏里展开的二级功能。 */
@@ -65,9 +69,10 @@ const PROJECT_VIEWS: { id: 'project' | 'tasks'; label: string }[] = [
   { id: 'tasks', label: '任务' },
 ]
 
-const TOP_VIEW_ICONS: Record<'ask' | 'projects', typeof MessageSquareText> = {
+const TOP_VIEW_ICONS: Record<'ask' | 'projects' | 'agent', typeof MessageSquareText> = {
   ask: MessageSquareText,
   projects: FolderKanban,
+  agent: Bot,
 }
 
 const PROJECT_VIEW_ICONS: Record<'project' | 'tasks', typeof MessageSquareText> = {
@@ -79,6 +84,7 @@ const PROJECT_VIEW_ICONS: Record<'project' | 'tasks', typeof MessageSquareText> 
 const VIEW_META: Record<View, { kicker: string; label: string }> = {
   ask: { kicker: '记录 01', label: '工作台' },
   projects: { kicker: '索引 02', label: '全部项目' },
+  agent: { kicker: '配置 03', label: '智能体与模型' },
   project: { kicker: '项目 03', label: '概览' },
   tasks: { kicker: '项目 04', label: '任务' },
 }
@@ -113,13 +119,39 @@ const OUTCOME_LABEL: Record<string, string> = {
   need_clarification: '需要补充信息',
 }
 
-/** 示例问题：语义层已覆盖，点一下直接填入输入框。 */
-const EXAMPLES = [
+/** 右侧栏可拖拽宽度（插件与工具面板空间偏紧，允许拉宽）。 */
+const SIDE_WIDTH_KEY = 'talk-to-sql.ui.sideWidth'
+const SIDE_DEFAULT_WIDTH = 340
+const SIDE_MIN_WIDTH = 300
+const SIDE_MAX_WIDTH = 640
+
+const clamp = (value: number, min: number, max: number) =>
+  Math.min(Math.max(value, min), Math.max(min, max))
+
+/** 兜底示例问题：仅当当前项目没有任何语义指标时，才退回这组通用示例。
+ *  正常情况下示例会从当前项目的语义指标动态生成（见 deriveExamples）。 */
+const FALLBACK_EXAMPLES = [
   '2024年6月，数码品类的实收金额是多少？',
   '2024年上半年，各渠道的实收金额和有效订单数是多少？按实收金额降序排列。',
   '2024年上半年，每月的有效订单数和实收金额是多少？按月份升序排列。',
   '2024年上半年，消费金额最高的10位客户是谁？',
 ]
+
+/** 从当前项目语义层提取示例问题；没有指标时返回空数组（界面转引导）。 */
+function deriveExamples(info: InfoResponse | null): string[] {
+  const sem = info?.semantic
+  const names = [
+    ...(sem?.native_metrics ?? []),
+    ...(sem?.annotated_metrics ?? []),
+  ]
+  if (names.length === 0) return []
+  const first = names.slice(0, 3)
+  return [
+    `${first[0]}的当前值是多少？`,
+    ...(first.length > 1 ? [`${first[0]}和${first[1]}分别按时间维度看，趋势如何？`] : []),
+    ...(first.length > 2 ? [`对比一下 ${first.slice(0, 2).join('、')} 和 ${first[2]}。`] : []),
+  ]
+}
 
 /** 把一条 SSE 事件翻译成一行可读进度；result/done 不产生进度行。 */
 function streamStage(ev: StreamEvent): StageStep | null {
@@ -290,6 +322,20 @@ export default function App() {
   const [kbItems, setKbItems] = useState<KnowledgeItem[]>([])
   const [kbHits, setKbHits] = useState<KnowledgeHit[] | null>(null)
   const [tab, setTab] = useState<SideTab>('history')
+  // 右侧栏宽度（可拖拽）：默认 340px，允许 300–640px，持久化到 localStorage。
+  const [sideWidth, setSideWidth] = useState<number>(() => {
+    const saved = Number(localStorage.getItem(SIDE_WIDTH_KEY))
+    return Number.isFinite(saved) ? clamp(saved, SIDE_MIN_WIDTH, SIDE_MAX_WIDTH) : SIDE_DEFAULT_WIDTH
+  })
+  const handleSideResize = useCallback((next: number) => {
+    const value = clamp(next, SIDE_MIN_WIDTH, SIDE_MAX_WIDTH)
+    setSideWidth(value)
+    localStorage.setItem(SIDE_WIDTH_KEY, String(value))
+  }, [])
+  const resetSideWidth = useCallback(() => {
+    setSideWidth(SIDE_DEFAULT_WIDTH)
+    localStorage.removeItem(SIDE_WIDTH_KEY)
+  }, [])
   // 会话标识：agent 的澄清是多轮的，必须跨请求保留。
   // 首次提问为空，服务端生成后回传，我们记住并在下一轮带上。
   const [sessionId, setSessionId] = useState<string | null>(null)
@@ -877,25 +923,62 @@ export default function App() {
                   问一句，拿到可核对的 <span className="stage-accent">SQL 与结果</span>
                 </h2>
                 <p className="hero-sub stage-sub">
-                  {info?.semantic?.source
-                    ? `语义层已覆盖 ${info.semantic.metrics ?? 0} 个指标与口径；`
-                    : ''}
-                  结果表可排序、过滤并导出 CSV。
+                  {info?.semantic?.source && (info.semantic.metrics ?? 0) > 0
+                    ? `语义层已就绪，覆盖 ${info.semantic.metrics} 个指标与口径；`
+                    : '结果表可排序、过滤并导出 CSV。'}
                   无法解析时会明确告诉你，而不是编一条看起来对的 SQL。
                 </p>
 
                 {composer}
 
-                <ul className="example-grid">
-                  {EXAMPLES.map((q) => (
-                    <li key={q}>
-                      <button className="example-card" onClick={() => setQuestion(q)}>
-                        <ArrowUpRight size={15} aria-hidden="true" className="example-arrow" />
-                        <span>{q}</span>
-                      </button>
-                    </li>
-                  ))}
-                </ul>
+                {(() => {
+                  const examples = deriveExamples(info)
+                  const hasMetrics = (info?.semantic?.metrics ?? 0) > 0
+                  if (examples.length > 0) {
+                    return (
+                      <ul className="example-grid">
+                        {examples.map((q) => (
+                          <li key={q}>
+                            <button className="example-card" onClick={() => setQuestion(q)}>
+                              <ArrowUpRight size={15} aria-hidden="true" className="example-arrow" />
+                              <span>{q}</span>
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    )
+                  }
+                  if (!hasMetrics) {
+                    return (
+                      <div className="stage-guide">
+                        这个项目还没有配置语义指标。你可以先去
+                        <button className="linkbtn" onClick={() => setView('projects')}>
+                          概览页配置语义层
+                        </button>
+                        ，或
+                        <button
+                          className="linkbtn"
+                          onClick={() => enterProject(projectId, 'tasks')}
+                        >
+                          新建任务
+                        </button>
+                        存一条 SQL，然后直接提问。
+                      </div>
+                    )
+                  }
+                  return (
+                    <ul className="example-grid">
+                      {FALLBACK_EXAMPLES.map((q) => (
+                        <li key={q}>
+                          <button className="example-card" onClick={() => setQuestion(q)}>
+                            <ArrowUpRight size={15} aria-hidden="true" className="example-arrow" />
+                            <span>{q}</span>
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  )
+                })()}
 
                 {history.length > 0 && (
                   <div className="stage-recent">
@@ -969,7 +1052,7 @@ export default function App() {
 
               {tablesPanel}
 
-              <div className="content-grid">
+              <div className="content-grid" style={{ '--side-w': `${sideWidth}px` } as CSSProperties}>
                 <section className="work" aria-label="查询结果">
                   {/* 屏幕阅读器播报：视觉进度条本身 aria-live，但结果状态也要读出来 */}
                   <div className="visually-hidden" role="status" aria-live="polite">
@@ -1041,6 +1124,17 @@ export default function App() {
                   )}
                 </section>
 
+                <Splitter
+                  axis="x"
+                  value={sideWidth}
+                  min={SIDE_MIN_WIDTH}
+                  max={SIDE_MAX_WIDTH}
+                  sign={1}
+                  onChange={handleSideResize}
+                  onReset={resetSideWidth}
+                  label="调整右侧栏宽度"
+                />
+
                 <aside className="side">
                   <div className="tabs">
                     <button
@@ -1074,12 +1168,32 @@ export default function App() {
                         busy={busy}
                       />
                     )}
-                    {tab === 'admin' && <PluginAdminPanel />}
+                    {tab === 'admin' && <PluginAdminPanel info={info} />}
                   </div>
                 </aside>
               </div>
             </div>
           )}
+        </main>
+      )}
+
+      {view === 'agent' && (
+        <main id="main-content" className="main">
+          <div className="page page-agent">
+            <span className="gutter-tag mono" aria-hidden="true">
+              03
+            </span>
+            <div className="page-head">
+              <div>
+                <h1 className="page-title">智能体与模型</h1>
+                <p className="page-sub">
+                  规划器、执行器与模型绑定 · 工具与能力授权 · 运行参数与配置文件
+                </p>
+              </div>
+              {info && <div className="env-chips"><EnvChips info={info} /></div>}
+            </div>
+            <PluginAdminPanel wide info={info} />
+          </div>
         </main>
       )}
 

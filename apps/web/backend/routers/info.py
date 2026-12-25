@@ -49,6 +49,10 @@ def info(request: Request) -> InfoResponse:
 
     provider = getattr(engine, "llm_provider", None)
     llm_available = bool(provider is not None and provider.available())
+    # 厂商与端点：从 provider 上安全读取，读不到就空串（NullLLM / 未装配时）。
+    # base_url 是公开属性；vendor 记在私有 _vendor 上，用 getattr 兜底。
+    llm_vendor = getattr(provider, "_vendor", "") or ""
+    llm_base_url = getattr(provider, "base_url", "") or ""
 
     caps: dict[str, Any] = {}
     try:
@@ -128,6 +132,8 @@ def info(request: Request) -> InfoResponse:
         planner_mode=engine.planner_mode,
         llm_available=llm_available,
         llm_model=getattr(provider, "model", "") or "",
+        llm_vendor=llm_vendor,
+        llm_base_url=llm_base_url,
         sources=engine.sources(),
         default_source=cfg.default_source,
         capabilities=caps,

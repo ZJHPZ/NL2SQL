@@ -15,11 +15,15 @@ import type {
   InfoResponse,
   KnowledgeHit,
   KnowledgeItem,
+  ModelDef,
+  ModelsResponse,
   ProjectCreateIn,
   ProjectDetail,
   ProjectListResponse,
   ProjectUpdateIn,
   QueryResponse,
+  SemanticModel,
+  SemanticSaveResult,
   SourceIn,
   SourceOut,
   SourceSnapshotResult,
@@ -323,6 +327,39 @@ export const api = {
   adminStats: (days = 30) =>
     request<AdminStats>(`/api/admin/stats?days=${days}`),
 
+  // ------------------------------------------------------------ 多模型管理
+  adminModels: () =>
+    request<ModelsResponse>('/api/admin/models'),
+
+  adminModelUpsert: (payload: ModelDef) =>
+    request<{ ok: boolean; models: ModelDef[]; restart_required: boolean; note: string }>(
+      '/api/admin/models', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }),
+
+  adminModelDelete: (name: string) =>
+    request<{
+      ok: boolean; models: ModelDef[]; bindings: Record<string, string>
+      removed_bindings: string[]; restart_required: boolean; note: string
+    }>(`/api/admin/models/${encodeURIComponent(name)}`, { method: 'DELETE' }),
+
+  adminModelBindings: (bindings: Record<string, string>) =>
+    request<{ ok: boolean; bindings: Record<string, string>; restart_required: boolean; note: string }>(
+      '/api/admin/models/bindings', {
+        method: 'POST',
+        body: JSON.stringify({ bindings }),
+      }),
+
+  adminModelTest: (payload: {
+    vendor: string; base_url: string; model: string; api_key: string
+  }) =>
+    request<{ ok: boolean; available: boolean; latency_ms?: number; model?: string; error?: string }>(
+      '/api/admin/models/test', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }),
+
   // ============================================================ M7 项目与数据源
   // 路径参数 {pid} 是准绳；X-Project-Id 头由 request() 统一注入。
 
@@ -347,6 +384,29 @@ export const api = {
     request<{ ok: boolean }>(
       `/api/projects/${encodeURIComponent(projectId)}`,
       { method: 'DELETE' },
+    ),
+
+  /** 读取项目当前语义层（结构化） */
+  getSemantic: (projectId: string) =>
+    request<SemanticModel>(
+      `/api/projects/${encodeURIComponent(projectId)}/semantic`,
+    ),
+
+  /** 基于数据源表结构生成参考语义层草稿（只返回，不落盘） */
+  draftSemantic: (
+    projectId: string,
+    payload: { use_llm?: boolean; with_samples?: boolean; source_id?: string } = {},
+  ) =>
+    request<SemanticModel>(
+      `/api/projects/${encodeURIComponent(projectId)}/semantic/draft`,
+      { method: 'POST', body: JSON.stringify(payload) },
+    ),
+
+  /** 保存语义层并热生效 */
+  saveSemantic: (projectId: string, payload: SemanticModel) =>
+    request<SemanticSaveResult>(
+      `/api/projects/${encodeURIComponent(projectId)}/semantic`,
+      { method: 'PUT', body: JSON.stringify(payload) },
     ),
 
   /** 新建或覆盖数据源（同 source_id 重复 → 覆盖，后端行为） */

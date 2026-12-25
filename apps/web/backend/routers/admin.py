@@ -98,6 +98,28 @@ class ConfigTextRequest(BaseModel):
     text: str = Field(..., min_length=1, max_length=100000)
 
 
+class ModelDefRequest(BaseModel):
+    """新增/更新一个模型。api_key 支持 env:NAME 引用或明文。"""
+    name: str = Field(..., min_length=1, max_length=64)
+    vendor: str = Field(default="deepseek", max_length=32)
+    base_url: str = Field(default="", max_length=512)
+    model: str = Field(default="", max_length=128)
+    api_key: str = Field(default="", max_length=512)
+
+
+class ModelBindingsRequest(BaseModel):
+    """组件 -> 模型 name 的绑定表。"""
+    bindings: dict[str, str] = Field(default_factory=dict)
+
+
+class ModelTestRequest(BaseModel):
+    """测试连通性（不落盘）。"""
+    vendor: str = Field(default="deepseek", max_length=32)
+    base_url: str = Field(default="", max_length=512)
+    model: str = Field(default="", max_length=128)
+    api_key: str = Field(default="", max_length=512)
+
+
 # --------------------------------------------------------------------- 辅助
 def _cfg_path(engine: Any) -> str:
     return engine.config.agent.config_path
@@ -574,5 +596,151 @@ def _persist(engine: Any) -> None:
         "plugins": {"enabled": list(engine.config.agent.enabled_plugins)},
         "capabilities": list(engine.config.agent.capabilities),
         "prompt": dict(engine.config.agent.prompt_files),
+        "models": [dict(m) for m in engine.config.agent.models],
+        "model": dict(engine.config.agent.model_bindings),
     }
     save_runtime_settings(path, payload)
+
+
+# --------------------------------------------------------------------- 模型库
+def _default_model_payload(engine: Any) -> dict[str, Any]:
+    """默认 provider（来自 .env）的元信息，供界面展示「默认模型」。"""
+    p = getattr(engine, "llm_provider", None)
+    return {
+        "vendor": getattr(p, "_vendor", "") or "",
+        "model": getattr(p, "model", "") or "",
+        "base_url": getattr(p, "base_url", "") or "",
+        "available": bool(p is not None and p.available()),
+    }
+
+
+@router.get("/models")
+def list_models(engine: Any = Depends(get_engine)) -> dict[str, Any]:
+    """列出多模型库 + 组件绑定 + 默认模型。
+
+    模型库变更需重启进程才真正生效（与插件同一条原则），
+    这里只读的是**配置文件里已存的**定义与绑定。
+    """
+    engine.connect()
+    return {
+        "models": [dict(m) for m in engine.config.agent.models],
+        "bindings": dict(engine.config.agent.model_bindings),
+        "default": _default_model_payload(engine),
+    }
+
+
+@router.post("/models")
+def upsert_model(req: ModelDefRequest,
+                 engine: Any = Depends(get_engine)) -> dict[str, Any]:
+    """新增或更新一个模型，写回配置文件。需重启进程生效。"""
+    engine.connect()
+    models = [dict(m) for m in engine.config.agent.models]
+    entry = req.model_dump()
+    entry["name"] = entry["name"].strip()
+    idx = next((i for i, m in enumerate(models)
+                if m.get("name") == entry["name"]), None)
+    if idx is None:
+        models.append(entry)
+    else:
+        models[idx] = entry
+    engine.config.agent.models = tuple(models)
+    _persist(engine)
+    return {
+        "ok": True,
+        "models": models,
+        "restart_required": True,
+        "note": "模型库已写入配置。因涉及运行期 provider 装配，需重启进程生效。",
+    }
+
+
+@router.delete("/models/{name}")
+def delete_model(name: str, engine: Any = Depends(get_engine)) -> dict[str, Any]:
+    """删除一个模型，并清理指向它的绑定。需重启进程生效。"""
+    engine.connect()
+    models = [dict(m) for m in engine.config.agent.models]
+    before = len(models)
+    models = [m for m in models if m.get("name") != name]
+    if len(models) == before:
+        raise HTTPException(status_code=404, detail=f"模型不存在: {name}")
+    engine.config.agent.models = tuple(models)
+    # 清理绑定里指向被删模型的条目
+    bindings = dict(engine.config.agent.model_bindings)
+    removed = [k for k, v in bindings.items() if v == name]
+    for k in removed:
+        bindings.pop(k, None)
+    engine.config.agent.model_bindings = bindings
+    _persist(engine)
+    return {
+        "ok": True,
+        "models": models,
+        "bindings": bindings,
+        "removed_bindings": removed,
+        "restart_required": True,
+        "note": "模型已删除；指向它的绑定已清理。需重启进程生效。",
+    }
+
+
+@router.post("/models/bindings")
+def save_bindings(req: ModelBindingsRequest,
+                  engine: Any = Depends(get_engine)) -> dict[str, Any]:
+    """保存组件 -> 模型绑定表。需重启进程生效。"""
+    engine.connect()
+    names = {m.get("name") for m in engine.config.agent.models}
+    cleaned = {k.strip(): v.strip() for k, v in req.bindings.items()
+               if k.strip() and v.strip()}
+    # 指向不存在的模型名要报错，避免保存一个必然失效的绑定
+    for comp, target in cleaned.items():
+        if target not in names:
+            raise HTTPException(
+                status_code=400,
+                detail=f"绑定 {comp} -> {target}：模型 {target} 不存在于模型库",
+            )
+    engine.config.agent.model_bindings = cleaned
+    _persist(engine)
+    return {
+        "ok": True,
+        "bindings": cleaned,
+        "restart_required": True,
+        "note": "绑定已写入配置，需重启进程生效。",
+    }
+
+
+@router.post("/models/test")
+def test_model(req: ModelTestRequest) -> dict[str, Any]:
+    """测试一个模型配置的连通性（不落盘、不改运行状态）。
+
+    用真实 provider 发一次最小 chat 请求，返回是否成功与耗时。
+    """
+    from nl2sql.llm.router import _build_provider, resolve_api_key
+
+    key = resolve_api_key(req.api_key)
+    provider = _build_provider(
+        api_key=key,
+        base_url=req.base_url or None,
+        model=req.model or None,
+        vendor=req.vendor or "deepseek",
+    )
+    if not provider.available():
+        return {"ok": False, "available": False,
+                "error": "配置不完整：需要 api_key、base_url、model 三者齐全"}
+
+    import time
+
+    from nl2sql.contracts.llm import ChatMessage
+    from nl2sql.llm import LLMError
+
+    started = time.perf_counter()
+    try:
+        provider.chat(
+            [ChatMessage(role="user", content="ping，请回复 ok")],
+            temperature=0.0, max_tokens=8,
+        )
+        latency_ms = int((time.perf_counter() - started) * 1000)
+        return {"ok": True, "available": True, "latency_ms": latency_ms,
+                "model": provider.model}
+    except LLMError as e:
+        return {"ok": False, "available": True,
+                "latency_ms": int((time.perf_counter() - started) * 1000),
+                "error": str(e)}
+    except Exception as e:  # noqa: BLE001 - 连通性测试要如实报一切失败
+        return {"ok": False, "available": True, "error": str(e)}

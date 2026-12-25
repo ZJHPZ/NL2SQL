@@ -2547,6 +2547,7 @@ p {
 .env-chip {
   font-size: 11.5px;
   color: var(--ink-3);
+  white-space: nowrap;
 }
 
 .env-chip b {
@@ -2734,6 +2735,32 @@ p {
 .stage-links .linkbtn:hover {
   color: var(--ink);
   border-bottom-color: var(--ink);
+}
+
+.stage-guide {
+  margin-top: 28px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 4px 8px;
+  padding: 14px 18px;
+  background: var(--paper-2);
+  border: 1px solid var(--rule);
+  border-radius: var(--r-sm);
+  color: var(--ink-2);
+  font-size: 13px;
+  line-height: 1.7;
+}
+
+.stage-guide .linkbtn {
+  padding: 0 0 1px;
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--olive);
+  border-radius: 0;
+  color: var(--olive);
+  font-size: 13px;
 }
 
 .stage-note {
@@ -2955,6 +2982,19 @@ p {
   border-color: rgba(168, 58, 42, .60);
 }
 
+/* 危险操作（删除项目 / 删除数据源）：与普通操作明显区分，避免误触 */
+.btn-danger {
+  background: transparent;
+  color: var(--vermilion);
+  border-color: rgba(168, 58, 42, .40);
+}
+
+.btn-danger:hover:not(:disabled) {
+  background: var(--vermilion);
+  border-color: var(--vermilion);
+  color: #fff;
+}
+
 .btn-tiny {
   height: 24px;
   padding: 0 8px;
@@ -3079,7 +3119,7 @@ p {
 /* ---------- 7. 结果区：记录纸 ---------- */
 .content-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 300px;
+  grid-template-columns: minmax(0, 1fr) 9px var(--side-w, 300px);
   gap: 44px;
   align-items: start;
 }
@@ -3453,7 +3493,8 @@ table.grid .null {
 
 .tabs {
   display: flex;
-  gap: 18px;
+  flex-wrap: wrap;
+  gap: 6px 18px;
   padding: 0;
   background: transparent;
   border: 0;
@@ -3583,6 +3624,260 @@ table.grid .null {
   background: var(--paper-2);
   color: var(--ink);
   font-family: var(--mono);
+}
+
+/* ---------- 智能体与模型（独立满宽配置页） ---------- */
+.admin-wide {
+  max-width: 1080px;
+}
+
+.admin-wide .admin-section {
+  padding: 18px 20px;
+  border-top: 1px solid var(--rule);
+}
+
+.admin-wide .admin-section:first-of-type {
+  border-top: 0;
+  padding-top: 4px;
+}
+
+.admin-wide .tool-list {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.admin-wide .tool-list li {
+  border: 1px solid var(--rule);
+  border-radius: var(--r-sm);
+  padding: 10px 12px;
+  background: var(--paper);
+}
+
+.admin-wide .cap-list {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.admin-wide .cap-list li {
+  border: 1px solid var(--rule);
+  border-radius: var(--r-sm);
+  padding: 10px 12px;
+  background: var(--paper);
+}
+
+.model-key {
+  min-width: 160px;
+  color: var(--ink-2);
+  font-weight: 600;
+}
+
+/* ---------- 模型页（当前生效模型 + 模型绑定）专属卡片与表单 ---------- */
+/* 设计语言沿用记录本：暖纸卡 + 1px 发丝墨线 + 橄榄绿标活跃、朱红标缺失。
+   不再复用 .safety-box（那是「能力」页的警告框，语义不符）。 */
+
+.model-card {
+  border: 1px solid var(--rule);
+  border-radius: var(--r-sm);
+  background: var(--paper-2);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.model-status-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.model-status-label {
+  font-size: var(--fs-meta);
+  color: var(--ink-3);
+  min-width: 56px;
+}
+
+.dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: 0 0 auto;
+}
+
+.dot-ok { background: var(--ok); }
+.dot-bad { background: var(--bad); }
+
+.model-kv {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.model-kv-row {
+  display: grid;
+  grid-template-columns: 72px minmax(0, 1fr);
+  gap: 12px;
+  padding: 6px 0;
+  border-top: 1px solid var(--rule);
+  align-items: baseline;
+}
+
+.model-kv-row:first-of-type { border-top: 0; padding-top: 2px; }
+
+.model-kv-row dt {
+  font-size: var(--fs-meta);
+  color: var(--ink-3);
+  margin: 0;
+}
+
+.model-kv-row dd {
+  font-size: var(--fs-meta);
+  color: var(--ink-2);
+  margin: 0;
+  word-break: break-all;
+  min-width: 0;
+}
+
+.model-note {
+  font-size: var(--fs-meta);
+  color: var(--ink-3);
+  line-height: 1.6;
+  border-left: 2px solid var(--bad);
+  padding-left: 10px;
+}
+
+.binding-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.binding-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.binding-name {
+  min-width: 160px;
+  max-width: 200px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink-2);
+  font-weight: 600;
+}
+
+.binding-input {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  padding: 0 10px;
+  background: var(--paper);
+  color: var(--ink);
+  border: 1px solid var(--rule-mid);
+  border-radius: var(--r-xs);
+  font-size: var(--fs-meta);
+}
+
+.binding-input:focus {
+  outline: none;
+  border-color: var(--accent-line);
+}
+
+.binding-add {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border-top: 1px dashed var(--rule-mid);
+  padding-top: 10px;
+}
+
+.binding-actions {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.binding-actions .btn-primary {
+  height: 30px;
+  padding: 0 16px;
+}
+
+/* 模型库（多模型管理） */
+.model-lib {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.model-lib-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 10px;
+  border: 1px solid var(--rule);
+  border-radius: var(--r-xs);
+  background: var(--paper);
+  flex-wrap: wrap;
+}
+
+.model-lib-info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.model-lib-name {
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.model-lib-url {
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.model-lib-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
+.model-form {
+  border-top: 1px dashed var(--rule-mid);
+  padding-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.model-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.model-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: var(--fs-meta);
+  color: var(--ink-3);
+}
+
+.model-field .binding-input {
+  width: 100%;
 }
 
 /* ---------- 9. 项目 / 任务：记录索引 + 记录页 ---------- */
@@ -5083,7 +5378,7 @@ table.grid td.mono {
   position: absolute;
   right: calc(100% + 12px);
   top: 50%;
-  transform: translateY(-50%);
+  transform: translateY(-50%) translateX(6px);
   padding: 5px 8px;
   background: var(--paper);
   color: var(--ink);
@@ -5093,6 +5388,20 @@ table.grid td.mono {
   letter-spacing: 0.14em;
   white-space: nowrap;
   box-shadow: 2px 2px 0 rgba(27, 24, 18, 0.14);
+  /* 默认隐藏：只在悬停或键盘聚焦印章时浮现，避免常驻遮挡内容 */
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: opacity 140ms var(--ease), transform 140ms var(--ease),
+    visibility 0s linear 140ms;
+}
+
+.agent-seal:hover .agent-seal-tag,
+.agent-seal:focus-visible .agent-seal-tag {
+  opacity: 1;
+  visibility: visible;
+  transform: translateY(-50%) translateX(0);
+  transition: opacity 140ms var(--ease), transform 140ms var(--ease);
 }
 
 /* ---- 抽屉 ---- */
@@ -5703,7 +6012,8 @@ table.grid td.mono {
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: 264px minmax(0, 1fr);
+  /* 左侧任务树（可拖拽，--tree-w 由 TasksPanel 写入）| 分隔条 | 右侧编辑区 */
+  grid-template-columns: var(--tree-w, 264px) 9px minmax(0, 1fr);
 }
 
 /* 左侧导航 */
@@ -5849,6 +6159,9 @@ table.grid td.mono {
 .ide-stat span {
   font-size: 11px;
   color: var(--ink-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .ide-overview-cols {
@@ -6137,7 +6450,7 @@ table.grid td.mono {
 /* ---------------------------------------------------------------- 响应式 */
 @media (max-width: 1180px) {
   .ide-body {
-    grid-template-columns: 228px minmax(0, 1fr);
+    grid-template-columns: var(--tree-w, 228px) 9px minmax(0, 1fr);
   }
 
   .ide-overview {
@@ -6162,7 +6475,13 @@ table.grid td.mono {
 
   .ide-body {
     grid-template-columns: 1fr;
+    /* 两行：上行任务树、下行编辑区。分隔条隐藏后不再占隐式行。 */
     grid-template-rows: auto minmax(420px, 1fr);
+  }
+
+  /* 窄屏下隐藏竖直分隔条：单列布局里它不参与拖拽，占一行会把编辑区挤出屏 */
+  .ide-body > .pane-splitter-x {
+    display: none;
   }
 
   .ide-workspace .task-side {
@@ -7565,4 +7884,352 @@ table.grid td.mono {
     border-top: 1px solid var(--rule-soft);
     overflow: visible;
   }
+}
+
+/* ================================================================
+   v17：任务工作台——板块对比度与可拖拽分栏
+   问题：任务树 / 编辑器 / 底部结果三块都是相近的米色，仅靠 1px 浅线分隔，
+   扫一眼分不清当前工作面；且底部面板展开时编辑器被压缩、不能调。
+   做法（只作用在 .page-ide，不动其它页面）：
+   - 三层明度：任务树 = 中间调（#e9e0cb）、编辑器 = 最亮主工作面（#fbf8ef）、
+     底部结果 = 更深托底（#e3d9c3，内容区 #f2ecdd），分隔线加深；
+   - 激活态提强：当前任务 = 亮卡片 + 左侧橄榄竖条；当前底部标签 = 浅底 + 橄榄下划线；
+   - 分栏手柄：左树右侧 9px 竖条、编辑器与底部面板之间 9px 横条，可拖拽/键盘/双击复位。
+   ================================================================ */
+.page-ide {
+  --panel-tree: #e9e0cb;
+  --panel-tree-raise: #f6f1e3;
+  --panel-editor: #fbf8ef;
+  --panel-bar: #ede4d0;
+  --panel-params: #f2ebda;
+  --panel-bottom: #e3d9c3;
+  --panel-bottom-body: #f2ecdd;
+  --panel-line: rgba(27, 24, 18, .18);
+  --panel-line-strong: rgba(27, 24, 18, .32);
+  --splitter-hover: rgba(74, 90, 58, .14);
+  --splitter-active: rgba(74, 90, 58, .36);
+}
+
+/* ---- 顶部标签条：比工作区更深一档，激活标签贴到编辑区底色 ---- */
+.page-ide .ide-tabs {
+  background: var(--panel-bar);
+  border-bottom: 1px solid var(--panel-line);
+}
+
+.page-ide .ide-tab {
+  color: var(--ink-2);
+}
+
+.page-ide .ide-tab:hover {
+  color: var(--ink);
+  background: rgba(255, 255, 255, .32);
+}
+
+.page-ide .ide-tab.active {
+  background: var(--panel-editor);
+  border-color: var(--panel-line);
+  color: var(--ink);
+  font-weight: 500;
+  box-shadow: inset 0 2px 0 var(--olive);
+}
+
+/* ---- 左侧任务树：中间调底；分隔由分栏手柄承担 ---- */
+.page-ide .ide-workspace .task-side {
+  background: var(--panel-tree);
+  border-right: 0;
+}
+
+.page-ide .task-side-head {
+  border-bottom: 1px solid var(--panel-line);
+}
+
+.page-ide .task-search {
+  background: var(--panel-tree-raise);
+  border-color: var(--panel-line);
+}
+
+.page-ide .tree-children {
+  border-left-color: var(--panel-line);
+}
+
+.page-ide .tree-folder-row:hover {
+  background: rgba(255, 255, 255, .40);
+}
+
+.page-ide .tree-folder-row.active {
+  background: rgba(74, 90, 58, .16);
+}
+
+.page-ide .tree-task {
+  color: var(--ink-2);
+}
+
+.page-ide .tree-task:hover {
+  background: rgba(255, 255, 255, .44);
+  color: var(--ink);
+}
+
+.page-ide .tree-task.active {
+  background: var(--panel-editor);
+  color: var(--ink);
+  font-weight: 500;
+  border-radius: 0 var(--r-sm) var(--r-sm) 0;
+  box-shadow: inset 3px 0 0 var(--olive), 0 1px 2px rgba(27, 24, 18, .10);
+}
+
+.page-ide .tree-task.active .kind-dot {
+  background: var(--olive);
+}
+
+.page-ide .tree-hint {
+  color: var(--ink-2);
+}
+
+/* ---- 中间编辑区：最亮主工作面 ---- */
+.page-ide .ide-workspace .task-main {
+  background: var(--panel-editor);
+}
+
+.page-ide .editor-shell {
+  background: var(--panel-editor);
+}
+
+.page-ide .editor-bar {
+  background: var(--panel-bar);
+  border-bottom: 1px solid var(--panel-line);
+}
+
+.page-ide .editor-bar .chip {
+  background: var(--panel-editor);
+  border-color: var(--panel-line);
+  color: var(--ink-2);
+}
+
+.page-ide .editor-note {
+  border-bottom: 1px solid var(--panel-line);
+}
+
+.page-ide .run-params {
+  background: var(--panel-params);
+  border-top: 0;
+  border-bottom: 1px solid var(--panel-line);
+}
+
+.page-ide .editor-cols {
+  background: var(--panel-editor);
+}
+
+.page-ide .editor-foot {
+  background: var(--panel-bar);
+  border-top: 1px solid var(--panel-line);
+  border-bottom: 0;
+}
+
+.page-ide .editor-foot .meta {
+  color: var(--ink-2);
+}
+
+/* ---- 底部结果面板：更深托底 + 内容区浅一档 ---- */
+.page-ide .bottom-panel {
+  background: var(--panel-bottom);
+  /* 高度由内联 style 控制（可拖拽）；这里只兜底小窗口下的最大值 */
+  max-height: calc(100% - 170px);
+  border-top: 0;
+}
+
+.page-ide .bottom-tabs {
+  background: var(--panel-bottom);
+  border-top: 0;
+  border-bottom: 1px solid var(--panel-line);
+  gap: 4px;
+}
+
+.page-ide .bottom-tab {
+  color: var(--ink-2);
+  border-radius: var(--r-sm) var(--r-sm) 0 0;
+}
+
+.page-ide .bottom-tab:hover {
+  color: var(--ink);
+  background: rgba(255, 255, 255, .30);
+}
+
+.page-ide .bottom-tab.active {
+  color: var(--ink);
+  font-weight: 600;
+  border-bottom-color: var(--olive);
+  background: var(--panel-bottom-body);
+}
+
+.page-ide .bottom-count {
+  color: var(--ink-2);
+}
+
+.page-ide .bottom-body {
+  background: var(--panel-bottom-body);
+  border-top: 0;
+}
+
+/* ---- 可拖拽分栏手柄 ---- */
+.pane-splitter {
+  position: relative;
+  flex: none;
+  z-index: 6;
+  background: transparent;
+  touch-action: none;
+  outline: none;
+  transition: background .12s ease;
+}
+
+.pane-splitter-x {
+  width: 9px;
+  cursor: col-resize;
+}
+
+.pane-splitter-y {
+  height: 9px;
+  cursor: row-resize;
+}
+
+/* 贯穿的细分隔线 */
+.pane-splitter::before {
+  content: "";
+  position: absolute;
+  background: var(--panel-line-strong, rgba(27, 24, 18, .30));
+  transition: background .12s ease;
+}
+
+.pane-splitter-x::before {
+  left: 50%;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  transform: translateX(-50%);
+}
+
+.pane-splitter-y::before {
+  top: 50%;
+  left: 0;
+  right: 0;
+  height: 1px;
+  transform: translateY(-50%);
+}
+
+/* 悬停/聚焦/拖动时出现的握把胶囊 */
+.pane-splitter-grip {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  border-radius: 999px;
+  background: var(--ink-2, rgba(27, 24, 18, .55));
+  opacity: 0;
+  transition: opacity .12s ease, background .12s ease;
+  pointer-events: none;
+}
+
+.pane-splitter-x .pane-splitter-grip {
+  width: 3px;
+  height: 36px;
+}
+
+.pane-splitter-y .pane-splitter-grip {
+  width: 36px;
+  height: 3px;
+}
+
+.pane-splitter:hover,
+.pane-splitter.is-dragging {
+  background: var(--splitter-hover, rgba(74, 90, 58, .14));
+}
+
+.pane-splitter:hover::before,
+.pane-splitter.is-dragging::before,
+.pane-splitter:focus-visible::before {
+  background: var(--olive, #4a5a3a);
+}
+
+.pane-splitter:hover .pane-splitter-grip,
+.pane-splitter:focus-visible .pane-splitter-grip,
+.pane-splitter.is-dragging .pane-splitter-grip {
+  opacity: 1;
+}
+
+.pane-splitter.is-dragging {
+  background: var(--splitter-active, rgba(74, 90, 58, .36));
+}
+
+.pane-splitter.is-dragging .pane-splitter-grip {
+  background: var(--panel-editor, #fbf8ef);
+}
+
+.pane-splitter:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--olive, #4a5a3a);
+}
+
+/* 拖动期间锁光标与文本选择（拖过编辑器时不会选中 SQL） */
+body.pane-resizing-x,
+body.pane-resizing-x * {
+  cursor: col-resize !important;
+  user-select: none !important;
+}
+
+body.pane-resizing-y,
+body.pane-resizing-y * {
+  cursor: row-resize !important;
+  user-select: none !important;
+}
+
+/* ---------------------------------------------------------------- 语义层编辑 */
+.sem-toolbar {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+.sem-llm-toggle {
+  display: inline-flex; align-items: center; gap: 6px;
+  font-size: 12px; color: var(--text-dim); cursor: pointer;
+}
+.sem-editor { margin-top: 6px; }
+.sem-subhead {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  margin: 10px 0 6px; font-size: 12px; font-weight: 600; color: var(--text);
+}
+.sem-table { display: flex; flex-direction: column; gap: 6px; }
+.sem-row {
+  display: grid;
+  grid-template-columns: minmax(90px, 0.9fr) minmax(140px, 1.8fr) minmax(90px, 1fr) minmax(110px, 1.2fr) 26px;
+  gap: 6px; align-items: center;
+}
+.sem-row input {
+  min-width: 0; padding: 5px 7px; font-size: 12px;
+  background: var(--bg); color: var(--text);
+  border: 1px solid var(--border); border-radius: 5px;
+}
+.sem-row input:focus { outline: none; border-color: var(--accent); }
+.sem-row-head {
+  font-size: 11px; color: var(--text-dim); padding: 0 2px;
+}
+.sem-row-head span { white-space: nowrap; }
+.sem-del { width: 26px; padding: 0; justify-content: center; }
+.sem-meta-line {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+.sem-lists {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px;
+}
+.sem-names { display: flex; flex-wrap: wrap; gap: 5px; }
+.sem-name {
+  display: inline-flex; align-items: baseline; gap: 5px;
+  padding: 3px 7px; font-size: 12px;
+  background: var(--bg); border: 1px solid var(--border); border-radius: 4px;
+  color: var(--text);
+}
+.sem-name em { font-style: normal; font-size: 10.5px; color: var(--text-dim); }
+@media (max-width: 900px) {
+  .sem-row { grid-template-columns: minmax(0, 1fr) 26px; }
+  .sem-row > input { grid-column: 1; }
+  .sem-row > .sem-del { grid-column: 2; grid-row: 1; }
+  .sem-row-head { display: none; }
+  .sem-lists { grid-template-columns: minmax(0, 1fr); }
 }

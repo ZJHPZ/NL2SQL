@@ -32,6 +32,8 @@ projects/
 .env.*
 local.toml
 *.local.yaml
+# 运行时生成的工作台配置（界面里改的会写回这里，属本机状态）
+config/nl2sql.toml
 
 # ---- 编辑器 / 系统 ----
 .vscode/

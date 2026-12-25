@@ -184,6 +184,14 @@ class AgentConfig:
     # 组件名 → 模板文件路径（相对工作目录）。例如 {"decision": "prompts/decision.md"}
     prompt_files: dict[str, str] = field(default_factory=dict)
 
+    # ---- 多模型 ----
+    # 组件 → 模型 name 的绑定（"planner" / "agent" 等）。指向 [[models]] 里的
+    # name；指向不存在的模型时回落默认 provider。来自 `[model]` 段。
+    model_bindings: dict[str, str] = field(default_factory=dict)
+    # 多模型库（来自 `[[models]]` 段）。每项是
+    # {"name","vendor","base_url","model","api_key"}。
+    models: tuple[dict[str, str], ...] = ()
+
     # ---- 运行期配置文件 ----
     # `config/nl2sql.toml` 的路径。空字符串表示不使用配置文件（全用代码默认）。
     config_path: str = "config/nl2sql.toml"

@@ -12,10 +12,11 @@
 import { useCallback, useEffect, useState } from 'react'
 import { api } from '../api'
 import type {
-  AdminStats, CapabilityInfo, PluginInfo, SkillInfo, ToolInfo, ToolsetInfo,
+  AdminStats, CapabilityInfo, DefaultModelInfo, InfoResponse, ModelDef,
+  PluginInfo, SkillInfo, ToolInfo, ToolsetInfo,
 } from '../types'
 
-type SubTab = 'tools' | 'capabilities' | 'stats' | 'settings'
+type SubTab = 'models' | 'tools' | 'capabilities' | 'stats' | 'settings'
 
 const pct = (x: number) => `${(x * 100).toFixed(1)}%`
 
@@ -25,9 +26,29 @@ function RiskBadge({ risk }: { risk: string }) {
   return <span className={`badge ${cls}`}>{label}</span>
 }
 
-export function PluginAdminPanel() {
+/** 从配置原文里解析出 `[model]` 段（各组件 → 模型名）。 */
+function parseModelBindings(text: string): Record<string, string> {
+  const out: Record<string, string> = {}
+  let inModel = false
+  for (const raw of text.split('\n')) {
+    const line = raw.trim()
+    if (/^\s*\[/.test(line)) {
+      inModel = /^\s*\[\s*model\s*\]/.test(line)
+      continue
+    }
+    if (!inModel) continue
+    const m = line.match(/^([A-Za-z0-9_.-]+)\s*=\s*(.+)$/)
+    if (m) out[m[1]] = m[2].trim().replace(/^['"]|['"]$/g, '')
+  }
+  return out
+}
+
+export function PluginAdminPanel({ wide = false, info = null }: {
+  wide?: boolean
+  info?: InfoResponse | null
+}) {
   const [data, setData] = useState<ToolsetInfo | null>(null)
-  const [tab, setTab] = useState<SubTab>('tools')
+  const [tab, setTab] = useState<SubTab>(wide ? 'models' : 'tools')
   const [busy, setBusy] = useState(false)
   const [msg, setMsg] = useState<string | null>(null)
   const [err, setErr] = useState<string | null>(null)
@@ -36,6 +57,25 @@ export function PluginAdminPanel() {
   const [stats, setStats] = useState<AdminStats | null>(null)
   const [statsDays, setStatsDays] = useState(30)
   const [loop, setLoop] = useState({ max_steps: 8, max_repeat: 2, temperature: 0 })
+  const [modelBindings, setModelBindings] = useState<Record<string, string>>({})
+  const [newBindingName, setNewBindingName] = useState('')
+  // 多模型库
+  const [modelsList, setModelsList] = useState<ModelDef[]>([])
+  const [defaultModel, setDefaultModel] = useState<DefaultModelInfo | null>(null)
+  const [modelForm, setModelForm] = useState<ModelDef>({
+    name: '', vendor: 'deepseek', base_url: '', model: '', api_key: '',
+  })
+  const [testingName, setTestingName] = useState<string | null>(null)
+  const [testResult, setTestResult] = useState<Record<string, string>>({})
+
+  const loadModels = useCallback(async () => {
+    const r = await api.adminModels()
+    if (!r.ok) return
+    setModelsList(r.data.models)
+    setDefaultModel(r.data.default)
+    // 绑定以 models 接口为准（而非从 config 文本解析），保证一致
+    setModelBindings(r.data.bindings)
+  }, [])
 
   const load = useCallback(async () => {
     const r = await api.adminTools()
@@ -53,8 +93,10 @@ export function PluginAdminPanel() {
     if (c.ok) {
       setCfgText(c.data.text)
       setCfgPath(c.data.path)
+      setModelBindings(parseModelBindings(c.data.text))
     }
-  }, [])
+    void loadModels()
+  }, [loadModels])
 
   useEffect(() => { void load() }, [load])
 
@@ -119,6 +161,67 @@ export function PluginAdminPanel() {
       await load()
     })
 
+  /** 「新增绑定」：把输入框里的组件名作为一个空绑定加入列表。 */
+  const addBinding = () => {
+    const name = newBindingName.trim()
+    if (!name || name in modelBindings) return
+    setModelBindings({ ...modelBindings, [name]: '' })
+    setNewBindingName('')
+  }
+
+  /** 把模型绑定写回配置文本并保存。保留原文其它段落不动。 */
+  /** 保存组件 -> 模型绑定（走 /api/admin/models/bindings）。 */
+  const saveModels = (next: Record<string, string>) =>
+    act(async () => {
+      const r = await api.adminModelBindings(next)
+      if (!r.ok) { setErr(`${r.error.error}: ${r.error.detail}`); return }
+      setModelBindings(r.data.bindings)
+      setMsg('模型绑定已保存（需重启进程生效）')
+      await loadModels()
+    })
+
+  /** 新增/更新一个模型（走 /api/admin/models）。 */
+  const upsertModel = () =>
+    act(async () => {
+      const name = modelForm.name.trim()
+      if (!name) { setErr('模型名不能为空'); return }
+      const r = await api.adminModelUpsert({ ...modelForm, name })
+      if (!r.ok) { setErr(`${r.error.error}: ${r.error.detail}`); return }
+      setModelsList(r.data.models)
+      setModelForm({ name: '', vendor: 'deepseek', base_url: '', model: '', api_key: '' })
+      setMsg('模型已写入配置（需重启进程生效）')
+      await loadModels()
+    })
+
+  /** 删除一个模型。 */
+  const deleteModel = (name: string) =>
+    act(async () => {
+      const r = await api.adminModelDelete(name)
+      if (!r.ok) { setErr(`${r.error.error}: ${r.error.detail}`); return }
+      setModelsList(r.data.models)
+      setModelBindings(r.data.bindings)
+      setMsg(`已删除 ${name}${r.data.removed_bindings.length ? `，并清理绑定 ${r.data.removed_bindings.join('、')}` : ''}（需重启生效）`)
+      await loadModels()
+    })
+
+  /** 测试某个模型的连通性。 */
+  const testModel = (m: ModelDef) =>
+    act(async () => {
+      setTestingName(m.name)
+      try {
+        const r = await api.adminModelTest({
+          vendor: m.vendor, base_url: m.base_url, model: m.model, api_key: m.api_key,
+        })
+        if (!r.ok) {
+          setTestResult({ [m.name]: r.data.error ?? '连接失败' })
+        } else {
+          setTestResult({ [m.name]: `OK · ${r.data.latency_ms ?? '?'} ms · ${r.data.model ?? ''}` })
+        }
+      } finally {
+        setTestingName(null)
+      }
+    })
+
   const saveConfig = () =>
     act(async () => {
       const r = await api.adminConfigSave(cfgText)
@@ -131,9 +234,15 @@ export function PluginAdminPanel() {
     return <div className="side-empty">{err ?? '加载中…'}</div>
   }
 
+  const modelKeys = Object.keys(modelBindings)
+
   return (
-    <div className="admin">
+    <div className={wide ? 'admin admin-wide' : 'admin'}>
       <div className="tabs sub">
+        <button className={tab === 'models' ? 'tab active' : 'tab'}
+                onClick={() => setTab('models')}>
+          模型
+        </button>
         <button className={tab === 'tools' ? 'tab active' : 'tab'}
                 onClick={() => setTab('tools')}>
           工具 <span className="meta">{data.tools.length}</span>
@@ -154,6 +263,207 @@ export function PluginAdminPanel() {
 
       {msg && <div className="alert alert-info">{msg}</div>}
       {err && <div className="alert alert-bad">{err}</div>}
+
+      {/* ------------------------------------------------------------ 模型 */}
+      {tab === 'models' && (
+        <div className="admin-section">
+          {/* 当前生效模型：如实展示 .env 里接的到底是什么，而非孤零零的模型名 */}
+          <div className="admin-title">当前生效模型</div>
+          <div className="admin-hint">
+            来自启动时加载的环境变量 <code className="mono">.env</code>：
+            这是智能体真正调用的模型，改它需编辑 <code className="mono">.env</code> 后重启进程。
+          </div>
+          {info ? (
+            <div className="model-card">
+              <div className="model-status-row">
+                <span className="model-status-label">接入状态</span>
+                {info.llm_available ? (
+                  <span className="badge badge-ok">
+                    <span className="dot dot-ok" aria-hidden="true" />
+                    已接入
+                  </span>
+                ) : (
+                  <span className="badge badge-bad">
+                    <span className="dot dot-bad" aria-hidden="true" />
+                    未接入
+                  </span>
+                )}
+              </div>
+              <dl className="model-kv">
+                <div className="model-kv-row">
+                  <dt>厂商</dt>
+                  <dd className="mono">{info.llm_vendor || '—'}</dd>
+                </div>
+                <div className="model-kv-row">
+                  <dt>模型</dt>
+                  <dd className="mono">{info.llm_model || '—'}</dd>
+                </div>
+                <div className="model-kv-row">
+                  <dt>端点</dt>
+                  <dd className="mono">{info.llm_base_url || '—'}</dd>
+                </div>
+              </dl>
+              {!info.llm_available && (
+                <div className="model-note">
+                  未接入模型：检查 <code className="mono">.env</code> 里的
+                  <code className="mono"> NL2SQL_LLM_API_KEY</code>、
+                  <code className="mono"> NL2SQL_LLM_BASE_URL</code>、
+                  <code className="mono"> NL2SQL_LLM_MODEL</code>，补全后重启进程即可。
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="meta">加载中…</div>
+          )}
+
+          {/* 模型库：可增删多个模型、测连通性 */}
+          <div className="admin-title">模型库</div>
+          <div className="admin-hint">
+            配置多个模型（各自厂商 / 端点 / Key），组件绑定其中一个。
+            增删模型与绑定都需<b>重启进程</b>才生效。
+          </div>
+          {modelsList.length === 0 ? (
+            <div className="meta">
+              还没有额外模型。下面新增一个，或在 <code className="mono">config/nl2sql.toml</code> 里手写
+              <code className="mono"> [[models]]</code> 段。
+            </div>
+          ) : (
+            <div className="model-lib">
+              {modelsList.map((m) => (
+                <div className="model-lib-row" key={m.name}>
+                  <div className="model-lib-info">
+                    <span className="model-lib-name mono">{m.name}</span>
+                    <span className="meta mono">{m.vendor}</span>
+                    <span className="meta mono">{m.model || '—'}</span>
+                    <span className="meta mono model-lib-url">{m.base_url || '—'}</span>
+                  </div>
+                  {testResult[m.name] && (
+                    <span className={`meta ${testResult[m.name].startsWith('OK') ? 'ok-text' : 'warn-text'}`}>
+                      {testResult[m.name]}
+                    </span>
+                  )}
+                  <div className="model-lib-actions">
+                    <button className="btn btn-tiny" disabled={busy || testingName === m.name}
+                            onClick={() => void testModel(m)}>
+                      {testingName === m.name ? '测试中…' : '测试'}
+                    </button>
+                    <button className="btn btn-tiny btn-cancel" disabled={busy}
+                            onClick={() => void deleteModel(m.name)}>
+                      删除
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          <div className="model-form">
+            <div className="admin-title" style={{ fontSize: 12 }}>新增模型</div>
+            <div className="model-form-grid">
+              <label className="model-field">
+                <span>名称</span>
+                <input className="binding-input mono" placeholder="唯一标识，如 deepseek-flash"
+                       value={modelForm.name}
+                       onChange={(e) => setModelForm({ ...modelForm, name: e.target.value })} />
+              </label>
+              <label className="model-field">
+                <span>厂商</span>
+                <select className="binding-input mono" value={modelForm.vendor}
+                        onChange={(e) => setModelForm({ ...modelForm, vendor: e.target.value })}>
+                  <option value="deepseek">deepseek</option>
+                  <option value="dashscope">dashscope</option>
+                  <option value="moonshot">moonshot</option>
+                  <option value="zhipu">zhipu</option>
+                  <option value="openai">openai</option>
+                </select>
+              </label>
+              <label className="model-field">
+                <span>模型名</span>
+                <input className="binding-input mono" placeholder="如 deepseek-chat / qwen-plus"
+                       value={modelForm.model}
+                       onChange={(e) => setModelForm({ ...modelForm, model: e.target.value })} />
+              </label>
+              <label className="model-field">
+                <span>端点</span>
+                <input className="binding-input mono" placeholder="留空用厂商默认端点"
+                       value={modelForm.base_url}
+                       onChange={(e) => setModelForm({ ...modelForm, base_url: e.target.value })} />
+              </label>
+              <label className="model-field">
+                <span>API Key</span>
+                <input className="binding-input mono" placeholder="env:NL2SQL_LLM_API_KEY 或明文"
+                       value={modelForm.api_key}
+                       onChange={(e) => setModelForm({ ...modelForm, api_key: e.target.value })} />
+              </label>
+            </div>
+            <button className="btn btn-primary" disabled={busy} onClick={upsertModel}>
+              添加模型
+            </button>
+          </div>
+
+          <div className="admin-title">模型绑定</div>
+          <div className="admin-hint">
+            给智能体的各组件指定模型（<code className="mono">planner</code> 规划器、
+            <code className="mono">agent</code> 智能体循环）。未绑定 = 用默认模型。
+          </div>
+          <div className="binding-list">
+            {modelKeys.map((k) => (
+              <div className="binding-row" key={k}>
+                <span className="binding-name mono" title={k}>{k}</span>
+                <select
+                  className="binding-input mono"
+                  value={modelBindings[k]}
+                  onChange={(e) => {
+                    const next = { ...modelBindings, [k]: e.target.value }
+                    setModelBindings(next)
+                  }}
+                >
+                  <option value="">默认模型</option>
+                  {modelsList.map((m) => (
+                    <option key={m.name} value={m.name}>{m.name}</option>
+                  ))}
+                </select>
+                <button
+                  className="btn btn-tiny btn-cancel"
+                  disabled={busy}
+                  title={`删除 ${k} 绑定`}
+                  onClick={() => {
+                    const next = { ...modelBindings }
+                    delete next[k]
+                    setModelBindings(next)
+                  }}
+                >
+                  删除
+                </button>
+              </div>
+            ))}
+          </div>
+          <div className="binding-add">
+            <input
+              className="binding-input mono"
+              placeholder="组件名，例如 planner / agent"
+              value={newBindingName}
+              onChange={(e) => setNewBindingName(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key !== 'Enter') return
+                addBinding()
+              }}
+            />
+            <button className="btn btn-tiny" disabled={busy} onClick={addBinding}>
+              添加
+            </button>
+          </div>
+          <div className="binding-actions">
+            <button className="btn btn-primary" disabled={busy}
+                    onClick={() => void saveModels(modelBindings)}>
+              保存模型绑定
+            </button>
+            <span className="meta">
+              默认：<b className="mono">{defaultModel ? `${defaultModel.vendor}/${defaultModel.model}` : '—'}</b>
+            </span>
+          </div>
+        </div>
+      )}
 
       {/* ------------------------------------------------------------ 工具 */}
       {tab === 'tools' && (

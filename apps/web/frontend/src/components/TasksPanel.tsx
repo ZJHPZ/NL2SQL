@@ -15,6 +15,7 @@
  *   5. 每次保存 / agent 修改都会留下版本记录，author="ai" 必须有角标。
  */
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
+import type { CSSProperties } from 'react'
 import { api } from '../api'
 import type {
   BackfillRecord,
@@ -39,6 +40,7 @@ import type {
   WriteDryRunResponse,
 } from '../types'
 import { ResultTable } from './ResultTable'
+import Splitter from './Splitter'
 
 /** CodeMirror 只在打开任务时才需要，单独拆 chunk 不拖慢首屏。 */
 const SqlEditor = lazy(() => import('./SqlEditor'))
@@ -63,6 +65,31 @@ function parseSqlIssue(
     line: Number(match[1]),
     col: match[2] ? Number(match[2]) : null,
     message: text,
+  }
+}
+
+// ---------------------------------------------------------------- 可拖拽分栏
+/** 工作台分栏尺寸记在 localStorage（按浏览器记忆，不写项目/任务库）。 */
+const UI_TREE_WIDTH_KEY = 'talk-to-sql.ui.treeWidth'
+const UI_BOTTOM_HEIGHT_KEY = 'talk-to-sql.ui.bottomHeight'
+const TREE_DEFAULT_WIDTH = 264
+const TREE_MIN_WIDTH = 200
+const TREE_MAX_WIDTH = 720
+/** 拖拽左侧任务树时至少给编辑区留出的宽度（px） */
+const EDITOR_MIN_WIDTH = 440
+const BOTTOM_DEFAULT_HEIGHT = 220
+const BOTTOM_MIN_HEIGHT = 150
+/** 拖拽底部面板时至少给编辑器留出的高度（px） */
+const EDITOR_MIN_HEIGHT = 220
+
+function readStoredSize(key: string): number | null {
+  try {
+    const raw = window.localStorage.getItem(key)
+    if (!raw) return null
+    const value = Number(raw)
+    return Number.isFinite(value) && value > 0 ? value : null
+  } catch {
+    return null
   }
 }
 
@@ -638,6 +665,89 @@ export function TasksPanel({
   const [detail, setDetail] = useState<TaskDetailResponse | null>(null)
   const [detailLoading, setDetailLoading] = useState(false)
   const [detailError, setDetailError] = useState<string | null>(null)
+
+  // 工作台分栏：左侧任务树宽度（null = 用 CSS 默认值）与底部面板高度（px）
+  const ideBodyRef = useRef<HTMLDivElement | null>(null)
+  const editorShellRef = useRef<HTMLDivElement | null>(null)
+  const [treeWidth, setTreeWidth] = useState<number | null>(() =>
+    readStoredSize(UI_TREE_WIDTH_KEY),
+  )
+  const [bottomHeight, setBottomHeight] = useState<number>(() =>
+    readStoredSize(UI_BOTTOM_HEIGHT_KEY) ?? BOTTOM_DEFAULT_HEIGHT,
+  )
+
+  const handleTreeResize = useCallback((next: number) => {
+    const bodyWidth = ideBodyRef.current?.clientWidth ?? 0
+    const max = Math.max(
+      TREE_MIN_WIDTH,
+      Math.min(TREE_MAX_WIDTH, bodyWidth - EDITOR_MIN_WIDTH),
+    )
+    setTreeWidth(Math.min(Math.max(next, TREE_MIN_WIDTH), max))
+  }, [])
+
+  const resetTreeWidth = useCallback(() => {
+    setTreeWidth(null)
+    try {
+      window.localStorage.removeItem(UI_TREE_WIDTH_KEY)
+    } catch {
+      /* 隐私模式等不可写场景忽略 */
+    }
+  }, [])
+
+  const handleBottomResize = useCallback((next: number) => {
+    const shellHeight = editorShellRef.current?.clientHeight ?? 0
+    const max = Math.max(BOTTOM_MIN_HEIGHT, shellHeight - EDITOR_MIN_HEIGHT)
+    setBottomHeight(Math.min(Math.max(next, BOTTOM_MIN_HEIGHT), max))
+  }, [])
+
+  const resetBottomHeight = useCallback(() => {
+    setBottomHeight(BOTTOM_DEFAULT_HEIGHT)
+  }, [])
+
+  // 分栏尺寸持久化（拖拽过程 setState 频繁，effect 合并写一次即可）
+  useEffect(() => {
+    if (treeWidth == null) return
+    try {
+      window.localStorage.setItem(UI_TREE_WIDTH_KEY, String(Math.round(treeWidth)))
+    } catch {
+      /* 忽略 */
+    }
+  }, [treeWidth])
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        UI_BOTTOM_HEIGHT_KEY,
+        String(Math.round(bottomHeight)),
+      )
+    } catch {
+      /* 忽略 */
+    }
+  }, [bottomHeight])
+
+  // 窗口缩小时把分栏尺寸夹回合法范围，避免把编辑区挤没
+  useEffect(() => {
+    const onResize = () => {
+      setTreeWidth((prev) => {
+        if (prev == null) return prev
+        const bodyWidth = ideBodyRef.current?.clientWidth ?? 0
+        if (!bodyWidth) return prev
+        const max = Math.max(
+          TREE_MIN_WIDTH,
+          Math.min(TREE_MAX_WIDTH, bodyWidth - EDITOR_MIN_WIDTH),
+        )
+        return Math.min(Math.max(prev, TREE_MIN_WIDTH), max)
+      })
+      setBottomHeight((prev) => {
+        const shellHeight = editorShellRef.current?.clientHeight ?? 0
+        if (!shellHeight) return prev
+        const max = Math.max(BOTTOM_MIN_HEIGHT, shellHeight - EDITOR_MIN_HEIGHT)
+        return Math.min(Math.max(prev, BOTTOM_MIN_HEIGHT), max)
+      })
+    }
+    window.addEventListener('resize', onResize)
+    return () => window.removeEventListener('resize', onResize)
+  }, [])
 
   // 编辑器
   const [name, setName] = useState('')
@@ -1834,7 +1944,15 @@ export function TasksPanel({
       {folderError && <div className="alert alert-bad">{folderError}</div>}
       {listError && <div className="alert alert-bad">{listError}</div>}
 
-      <div className="ide-body">
+      <div
+        className="ide-body"
+        ref={ideBodyRef}
+        style={
+          treeWidth != null
+            ? ({ '--tree-w': `${Math.round(treeWidth)}px` } as CSSProperties)
+            : undefined
+        }
+      >
         <aside className="task-side" aria-label="任务导航">
           <div className="task-side-head">
             <input
@@ -1905,6 +2023,17 @@ export function TasksPanel({
             </button>
           </div>
         </aside>
+
+        <Splitter
+          axis="x"
+          value={treeWidth ?? TREE_DEFAULT_WIDTH}
+          min={TREE_MIN_WIDTH}
+          max={TREE_MAX_WIDTH}
+          sign={1}
+          onChange={handleTreeResize}
+          onReset={resetTreeWidth}
+          label="调整任务导航宽度"
+        />
 
         <section className="task-main" aria-live="polite">
           {detailLoading && <div className="loading">正在加载任务…</div>}
@@ -1994,7 +2123,7 @@ export function TasksPanel({
           )}
 
           {detail && (
-            <div className="editor-shell">
+            <div className="editor-shell" ref={editorShellRef}>
               <div className="editor-bar">
                 <input
                   className="editor-name"
@@ -2270,7 +2399,26 @@ export function TasksPanel({
                 </span>
               </div>
 
-              <div className="bottom-panel">
+              {bottom && (
+                <Splitter
+                  axis="y"
+                  value={bottomHeight}
+                  min={BOTTOM_MIN_HEIGHT}
+                  max={Math.max(
+                    BOTTOM_MIN_HEIGHT,
+                    (editorShellRef.current?.clientHeight ?? 720) - EDITOR_MIN_HEIGHT,
+                  )}
+                  sign={-1}
+                  onChange={handleBottomResize}
+                  onReset={resetBottomHeight}
+                  label="调整结果面板高度"
+                />
+              )}
+
+              <div
+                className="bottom-panel"
+                style={bottom ? { height: Math.round(bottomHeight) } : undefined}
+              >
                 <div className="bottom-tabs" role="tablist" aria-label="运行与版本">
                   <button
                     type="button"

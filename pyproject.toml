@@ -33,7 +33,7 @@ agent = ["langgraph>=0.2"]
 # 调度线程本身是几十行的 stdlib threading，不引入完整的调度框架。
 # sqlglot：任务保存/运行前的 L1 语法 + L2 绑定校验（按数据源方言与表结构，
 # 见 nl2sql/sqlcheck.py）；版本上限 <31，原因同上。
-web = ["fastapi>=0.110", "uvicorn[standard]>=0.29", "apscheduler>=3.10", "sqlglot>=30.41,<31"]
+web = ["fastapi>=0.110", "uvicorn[standard]>=0.29", "apscheduler>=3.10", "sqlglot>=30.41,<31", "python-dotenv>=1.0"]
 # 开发工具
 dev = ["pytest>=8.0", "pandas>=2.0"]
 

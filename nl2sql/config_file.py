@@ -52,13 +52,15 @@ class RuntimeSettings:
     分开的好处是"哪些参数能在线改"一目了然，不用去翻整个 config。
     """
 
-    __slots__ = ("loop", "prompt_files", "model_bindings", "disabled_tools",
-                 "enabled_plugins", "capabilities", "source_path", "raw")
+    __slots__ = ("loop", "prompt_files", "model_bindings", "models",
+                 "disabled_tools", "enabled_plugins", "capabilities",
+                 "source_path", "raw")
 
     def __init__(self) -> None:
         self.loop: dict[str, Any] = {}
         self.prompt_files: dict[str, str] = {}
         self.model_bindings: dict[str, str] = {}
+        self.models: list[dict[str, str]] = []
         self.disabled_tools: list[str] = []
         self.enabled_plugins: list[str] = []
         # None 表示"沿用代码默认"；有值表示配置文件显式指定
@@ -71,6 +73,7 @@ class RuntimeSettings:
             "loop": dict(self.loop),
             "prompt_files": dict(self.prompt_files),
             "model_bindings": dict(self.model_bindings),
+            "models": [dict(m) for m in self.models],
             "disabled_tools": list(self.disabled_tools),
             "enabled_plugins": list(self.enabled_plugins),
             "capabilities": (None if self.capabilities is None
@@ -150,6 +153,22 @@ def load_runtime_settings(path: str | Path | None) -> RuntimeSettings:
     if isinstance(model, dict):
         s.model_bindings = {str(k): str(v) for k, v in model.items()}
 
+    models = raw.get("models") or []
+    if isinstance(models, list):
+        for entry in models:
+            if not isinstance(entry, dict):
+                raise ConfigError("[[models]] 每一项必须是表（table）")
+            name = str(entry.get("name", "")).strip()
+            if not name:
+                raise ConfigError("[[models]] 缺少 name")
+            s.models.append({
+                "name": name,
+                "vendor": str(entry.get("vendor", "")).strip(),
+                "base_url": str(entry.get("base_url", "")).strip(),
+                "model": str(entry.get("model", "")).strip(),
+                "api_key": str(entry.get("api_key", "")).strip(),
+            })
+
     tools = raw.get("tools") or {}
     if isinstance(tools, dict):
         disabled = tools.get("disabled") or []
@@ -193,6 +212,10 @@ def apply_to_agent_config(agent_cfg: Any, settings: RuntimeSettings) -> Any:
         changes["enabled_plugins"] = tuple(settings.enabled_plugins)
     if settings.prompt_files:
         changes["prompt_files"] = dict(settings.prompt_files)
+    if settings.model_bindings:
+        changes["model_bindings"] = dict(settings.model_bindings)
+    if settings.models:
+        changes["models"] = tuple(dict(m) for m in settings.models)
     return replace(agent_cfg, **changes) if changes else agent_cfg
 
 
@@ -260,8 +283,21 @@ def render_config_toml(settings: dict[str, Any]) -> str:
         lines += ["", "[prompt]", "# 外置 Prompt 模板文件（相对路径按工作目录解析）"]
         for k, v in prompt.items():
             lines.append(f'{k} = "{v}"')
+    models = settings.get("models") or []
+    if models:
+        lines += ["", "# 多模型库：组件绑定（[model] 段）指向这里的 name。"]
+        for m in models:
+            lines += [
+                "[[models]]",
+                f'name = "{m.get("name", "")}"',
+                f'vendor = "{m.get("vendor", "")}"',
+                f'base_url = "{m.get("base_url", "")}"',
+                f'model = "{m.get("model", "")}"',
+                f'api_key = "{m.get("api_key", "")}"',
+                "",
+            ]
     if model:
-        lines += ["", "[model]", "# 各组件绑定的模型名"]
+        lines += ["", "[model]", "# 各组件绑定的模型 name（指向 [[models]].name）"]
         for k, v in model.items():
             lines.append(f'{k} = "{v}"')
     lines.append("")

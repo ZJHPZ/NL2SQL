@@ -24,6 +24,7 @@ from .providers import (
     NullLLM,
     OpenAICompatProvider,
 )
+from .router import ModelRouter
 
 __all__ = [
     "RulePlanner",
@@ -36,6 +37,7 @@ __all__ = [
     "MockLLM",
     "NullLLM",
     "LLMError",
+    "ModelRouter",
     "DEFAULT_BASE_URLS",
     "DEFAULT_MODELS",
     "build_provider",

@@ -19,6 +19,7 @@ from __future__ import annotations
 import os
 from contextlib import asynccontextmanager
 from datetime import datetime
+from pathlib import Path
 from typing import AsyncIterator
 
 from fastapi import FastAPI
@@ -33,6 +34,7 @@ from .routers import info as info_router
 from .routers import knowledge as knowledge_router
 from .routers import projects as projects_router
 from .routers import query as query_router
+from .routers import semantic as semantic_router
 from .routers import tasks as tasks_router
 from .shell_config import build_shell_config, read_env
 
@@ -40,6 +42,47 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 FRONTEND_DIST = os.path.abspath(
     os.path.join(HERE, "..", "frontend", "dist")
 )
+
+# 项目根目录（apps/web/backend -> 向上三级）。.env 的**唯一权威位置**是这里，
+# 与 `.gitignore` 里忽略的那个 `.env` 保持一致，不随启动工作目录漂移。
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
+
+
+def _load_dotenv() -> None:
+    """启动时加载项目根目录的 `.env` 到进程环境变量。
+
+    设计要点：
+    - **已存在的环境变量优先**：shell 里显式 `export` 的值不会被 `.env` 覆盖，
+      这样「命令行注入 > 文件默认」的直觉成立，测试也能用环境变量覆盖文件。
+    - 缺 `.env` 不报错：个人场景零配置优先，没有模型时核心自动降级为规则规划器。
+    - 优先用 `python-dotenv`（支持引号/注释/`export` 前缀等真实写法）；
+      未安装时退化为极简解析，保证 Web 后端在任何依赖形态下都能起来。
+    """
+    env_path = PROJECT_ROOT / ".env"
+    if not env_path.is_file():
+        return
+    try:
+        from dotenv import load_dotenv
+
+        load_dotenv(dotenv_path=env_path, override=False)
+    except ImportError:
+        # 极简解析：只处理 `KEY=value`（value 允许无引号或双/单引号包裹），
+        # 跳过空行与 `#` 注释，不展开 `export`/变量插值——够用即可。
+        for raw in env_path.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, value = line.partition("=")
+            key = key.strip()
+            value = value.strip()
+            if not key:
+                continue
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+                value = value[1:-1]
+            os.environ.setdefault(key, value)
+
+
+_load_dotenv()
 
 
 @asynccontextmanager
@@ -192,6 +235,7 @@ def create_app() -> FastAPI:
     app.include_router(knowledge_router.router)
     app.include_router(admin_router.router)
     app.include_router(projects_router.router)
+    app.include_router(semantic_router.router)
     app.include_router(tasks_router.router)
 
     # ---------------------------------------------------------- 异常处理

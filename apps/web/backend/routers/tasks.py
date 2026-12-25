@@ -194,6 +194,7 @@ def create_task(project_id: str, req: TaskCreateRequest,
         )
     except NL2SQLError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    hub.invalidate_task_count(project_id)
     return {"task": _summary(task), "revision": task.revision}
 
 
@@ -242,6 +243,7 @@ def delete_task(project_id: str, task_id: str,
     store, _engine = _store_for(hub, project_id)
     _task_or_404(store, task_id)
     store.delete(task_id)
+    hub.invalidate_task_count(project_id)
     return {"ok": True}
 
 

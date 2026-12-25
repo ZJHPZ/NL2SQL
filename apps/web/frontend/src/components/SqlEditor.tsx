@@ -227,10 +227,11 @@ const paperTheme = EditorView.theme(
     },
     '.cm-line': { padding: '0 18px 0 12px' },
     '.cm-gutters': {
-      backgroundColor: 'var(--paper-2)',
+      // 工作台里 --panel-bar 与编辑区底色形成明度差；其它页面回退到纸面 2
+      backgroundColor: 'var(--panel-bar, var(--paper-2))',
       color: 'var(--ink-3)',
       border: 'none',
-      borderRight: '1px solid rgba(27, 24, 18, 0.10)',
+      borderRight: '1px solid var(--panel-line, rgba(27, 24, 18, 0.12))',
       minWidth: '54px',
     },
     '.cm-lineNumbers .cm-gutterElement': {
@@ -238,7 +239,7 @@ const paperTheme = EditorView.theme(
       minWidth: '30px',
       textAlign: 'right',
     },
-    '.cm-activeLine': { backgroundColor: 'rgba(27, 24, 18, 0.035)' },
+    '.cm-activeLine': { backgroundColor: 'rgba(74, 90, 58, 0.055)' },
     '.cm-activeLineGutter': {
       backgroundColor: 'transparent',
       color: 'var(--ink-2)',

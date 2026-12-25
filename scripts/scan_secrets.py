@@ -19,8 +19,11 @@ PATTERNS = [
     ("私钥块", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
 ]
 
-# 占位符：全是标点 / 全是 x 或 * / 尖括号包起来 / 明显是变量名
-PLACEHOLDER = re.compile(r"^[.\-_*·xX\s]*$|^<[^>]*>$|^\$\{[^}]*\}$|^%\([^)]*\)s$")
+# 占位符：全是标点 / 全是 x 或 * / 尖括号包起来 / 明显是变量名 /
+# 环境变量引用（本项目"密码不落盘"的写法：env:NAME 指从环境变量取，不是密钥本体）
+PLACEHOLDER = re.compile(
+    r"^[.\-_*·xX\s]*$|^<[^>]*>$|^\$\{[^}]*\}$|^%\([^)]*\)s$|^env:[A-Za-z_][A-Za-z0-9_]*$"
+)
 
 
 def is_placeholder(value: str) -> bool:

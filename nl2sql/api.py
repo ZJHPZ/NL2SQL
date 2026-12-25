@@ -281,13 +281,26 @@ class NL2SQL:
         provider = self.llm_provider or NullLLM()
         llm_ready = bool(provider.available())
 
+        # 多模型路由：让 planner / agent 各自绑定不同模型（见 nl2sql/llm/router.py）。
+        # 未配置多模型时，router 对任何组件都回落 default provider，行为与旧版一致。
+        from .llm.router import ModelRouter
+
+        self.model_router = ModelRouter(
+            default=provider,
+            models=list(self.config.agent.models),
+            bindings=self.config.agent.model_bindings,
+        )
+        planner_provider = self.model_router.provider_for("planner")
+        agent_provider = self.model_router.provider_for("agent")
+        planner_ready = bool(planner_provider.available())
+
         configured_mode = self.config.agent.planner
         mode = configured_mode
         if mode == "agent":
             # 默认模式：线性管线不再是主路径，而是 `nl2sql.solve` 工具与
             # 无模型时的兜底。它的规划器仍选实测最优的 hybrid（无模型则 rule），
             # 这样 agent 调 solve 拿到的计划质量与其他模式一致。
-            mode = "hybrid" if llm_ready else "rule"
+            mode = "hybrid" if planner_ready else "rule"
         elif mode == "auto":
             # 旧默认：有模型就用 **hybrid（规则优先 + 模型兜底）**。
             #
@@ -309,23 +322,23 @@ class NL2SQL:
             #     **并列最高分 + 最低代价**，而不是"省钱但略差"
             #
             # 没有可用模型时退化为 rule（hybrid 没有模型就是 rule）。
-            mode = "hybrid" if llm_ready else "rule"
+            mode = "hybrid" if planner_ready else "rule"
 
         planner: object
-        if mode == "llm" and llm_ready:
-            planner = LLMPlanner(provider, model)
+        if mode == "llm" and planner_ready:
+            planner = LLMPlanner(planner_provider, model)
             self.planner_mode = "llm"
-        elif mode == "hybrid_verified" and llm_ready:
+        elif mode == "hybrid_verified" and planner_ready:
             from .llm import PlanVerifier, VerifiedHybridPlanner
 
             planner = VerifiedHybridPlanner(
-                RulePlanner(model), LLMPlanner(provider, model),
-                verifier=PlanVerifier(provider, model),
+                RulePlanner(model), LLMPlanner(planner_provider, model),
+                verifier=PlanVerifier(planner_provider, model),
             )
             self.planner_mode = "hybrid_verified"
         elif mode in ("hybrid", "hybrid_verified"):
             planner = HybridPlanner(
-                RulePlanner(model), LLMPlanner(provider, model) if llm_ready else None,
+                RulePlanner(model), LLMPlanner(planner_provider, model) if planner_ready else None,
             )
             self.planner_mode = "rule(hybrid 降级)"
         else:
@@ -356,7 +369,7 @@ class NL2SQL:
             max_rows=self.config.safety.max_rows,
             timeout_s=self.config.safety.timeout_s,
         )
-        self._build_agent_runtime(configured_mode, provider, model, adapter, caps)
+        self._build_agent_runtime(configured_mode, agent_provider, model, adapter, caps)
 
     # ------------------------------------------------------------ agent 装配
     def _build_agent_runtime(self, mode: str, provider: Any, model: Any,
@@ -1022,6 +1035,12 @@ class NL2SQL:
         cfg = self.config.resolve_source(source_id)
         self.connect()
         return self._catalog.tables(cfg.source_id)
+
+    def adapter(self, source_id: str | None = None) -> Any:
+        """返回某数据源的适配器（壳层做取值采样等只读探测用）。"""
+        cfg = self.config.resolve_source(source_id)
+        self.connect()
+        return self._adapters.get(cfg.source_id)
 
     def task_schema(self, source_id: str | None = None) -> dict[str, list[str]]:
         """任务 SQL 绑定校验用的表结构（``{表: [列...]}``，来自本地快照，不连库）。"""

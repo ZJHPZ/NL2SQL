@@ -99,6 +99,8 @@ export interface InfoResponse {
   planner_mode: string
   llm_available: boolean
   llm_model: string
+  llm_vendor: string
+  llm_base_url: string
   sources: string[]
   default_source: string | null
   capabilities: Record<string, unknown>
@@ -324,6 +326,65 @@ export interface ProjectUpdateIn {
   semantic?: string
   metrics_path?: string
   data_write?: DataWriteSettings
+}
+
+/** 语义层：单个指标（GET / draft / PUT 共用） */
+export interface SemanticMetric {
+  name: string
+  label: string
+  description: string
+  /** 完整 SQL 聚合表达式，如 SUM(amount) */
+  expr: string
+  synonyms: string[]
+  decimals?: number | null
+  ratio?: boolean
+  window?: boolean
+}
+
+/** 语义层：单个维度 */
+export interface SemanticDimension {
+  name: string
+  expr: string
+  description: string
+  synonyms: string[]
+  grain?: string | null
+  table?: string | null
+}
+
+/** 语义层：表关联（由外键实体推导） */
+export interface SemanticJoin {
+  name: string
+  table: string
+  condition: string
+  kind: string
+}
+
+/** 语义层结构化定义（GET 当前 / draft 草稿 / PUT 保存 的形状一致） */
+export interface SemanticModel {
+  exists: boolean
+  source_id: string
+  version: string
+  base_table: string
+  base_alias: string
+  metrics: SemanticMetric[]
+  dimensions: SemanticDimension[]
+  joins: SemanticJoin[]
+  semantic_mode?: string
+  metrics_path?: string
+  warnings?: string[]
+  /** 草稿标记（仅 /draft 返回） */
+  is_draft?: boolean
+  used_llm?: boolean
+}
+
+export interface SemanticSaveResult {
+  ok: boolean
+  path: string
+  metrics: number
+  dimensions: number
+  joins: number
+  warnings: string[]
+  engine_ready: boolean
 }
 
 /** JDBC 驱动状态。kind ∈ sqlite / mysql / postgresql / mssql */
@@ -929,6 +990,31 @@ export interface ToolsetInfo {
   loop: Record<string, number>
   planner_mode: string
   version: string
+}
+
+// ---------------------------------------------------------------- 多模型管理
+/** 模型库中的一个模型定义 */
+export interface ModelDef {
+  name: string
+  vendor: string
+  base_url: string
+  model: string
+  api_key: string
+}
+
+/** 默认模型（来自 .env）的元信息 */
+export interface DefaultModelInfo {
+  vendor: string
+  model: string
+  base_url: string
+  available: boolean
+}
+
+/** GET /api/admin/models 的响应 */
+export interface ModelsResponse {
+  models: ModelDef[]
+  bindings: Record<string, string>
+  default: DefaultModelInfo
 }
 
 // ---------------------------------------------------------------- 使用统计（M5）

@@ -139,6 +139,10 @@ class InfoResponse(BaseModel):
     planner_mode: str
     llm_available: bool
     llm_model: str = ""
+    # 模型厂商与端点。让「智能体与模型」面板能如实展示 .env 里接的到底是什么，
+    # 而不只是一个孤零零的模型名。
+    llm_vendor: str = ""
+    llm_base_url: str = ""
     sources: list[str] = Field(default_factory=list)
     default_source: str | None = None
     capabilities: dict[str, Any] = Field(default_factory=dict)
@@ -848,3 +852,49 @@ class SyncInfoResponse(ApiModel):
     state: dict[str, Any] = Field(default_factory=dict)
     events: list[dict[str, Any]] = Field(default_factory=list)
     dirty: list[dict[str, Any]] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------- 语义层编辑
+class SemanticMetricIn(ApiModel):
+    """语义层草稿/保存里的单个指标。expr 是完整 SQL 聚合表达式。"""
+
+    name: str = Field(..., min_length=1, max_length=80)
+    label: str = Field(default="", max_length=120)
+    description: str = Field(default="", max_length=500)
+    expr: str = Field(..., min_length=1, max_length=2000)
+    synonyms: list[str] = Field(default_factory=list)
+    decimals: int | None = Field(default=None, ge=0, le=8)
+    ratio: bool = False
+    window: bool = False
+
+
+class SemanticDimensionIn(ApiModel):
+    name: str = Field(..., min_length=1, max_length=80)
+    expr: str = Field(default="", max_length=1000)
+    description: str = Field(default="", max_length=500)
+    synonyms: list[str] = Field(default_factory=list)
+    grain: str | None = Field(default=None, max_length=16)
+    table: str | None = Field(default=None, max_length=120)
+
+
+class SemanticJoinIn(ApiModel):
+    name: str = Field(..., min_length=1, max_length=80)
+    table: str = Field(..., min_length=1, max_length=200)
+    condition: str = Field(..., min_length=1, max_length=1000)
+    kind: str = Field(default="left", max_length=16)
+
+
+class SemanticModelIn(ApiModel):
+    source_id: str = Field(default="", max_length=80)
+    version: str = Field(default="draft-v1", max_length=40)
+    base_table: str = Field(..., min_length=1, max_length=200)
+    base_alias: str = Field(default="f", max_length=32)
+    metrics: list[SemanticMetricIn] = Field(default_factory=list)
+    dimensions: list[SemanticDimensionIn] = Field(default_factory=list)
+    joins: list[SemanticJoinIn] = Field(default_factory=list)
+
+
+class SemanticDraftRequest(ApiModel):
+    source_id: str | None = Field(default=None, max_length=80)
+    use_llm: bool = True
+    with_samples: bool = True

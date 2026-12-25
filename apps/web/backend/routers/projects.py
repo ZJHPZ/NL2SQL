@@ -84,17 +84,48 @@ def _entry_for(hub: ProjectHub, project_id: str) -> EngineEntry:
 
 
 def _task_count(hub: ProjectHub, project_id: str) -> int:
+    """任务计数（只读、带缓存）。
+
+    ``/api/projects`` 列表会为每个项目各跑一次计数；旧实现每次都
+    ``TaskStore(path)`` 构造，触发整套 ``_init_schema``（WAL 设置 +
+    ``executescript(_SCHEMA)`` + 迁移检查 + ``table_info``），遇到
+    e2e-shop 这种 wal 未 checkpoint 的库单次就 3s+。这里改成：
+
+    1. 直接 ``sqlite3.connect`` 以只读方式 ``COUNT(*)``，跳过建表/迁移；
+    2. 结果挂在 ``ProjectHub`` 的 TTL 缓存上，默认项目用引擎里的
+       ``task_store`` 计数（本身已长连接，不慢）。
+    """
+    cached = hub.task_count_cached(project_id)
+    if cached is not None:
+        return cached
     if project_id == DEFAULT_PROJECT_ID:
         entry = hub.default_entry()
         store = getattr(entry.engine, "task_store", None) if entry.engine else None
-        return store.count() if store is not None else 0
-    path = os.path.join(hub.store.project_dir(project_id), "state", "tasks.db")
+        count = store.count() if store is not None else 0
+    else:
+        path = os.path.join(hub.store.project_dir(project_id), "state", "tasks.db")
+        count = _readonly_task_count(path)
+    hub.set_task_count_cached(project_id, count)
+    return count
+
+
+def _readonly_task_count(path: str) -> int:
+    """只读打开任务库计数；打不开/损坏一律返回 0，不拖垮项目列表。"""
     if not os.path.isfile(path):
         return 0
-    try:
-        from nl2sql.tasks import TaskStore
+    import sqlite3
 
-        return TaskStore(path).count()
+    try:
+        conn = sqlite3.connect(
+            f"file:{path}?mode=ro", timeout=2, uri=True
+        )
+        try:
+            row = conn.execute(
+                "SELECT COUNT(*) AS n FROM task"
+            ).fetchone()
+            return int(row[0]) if row else 0
+        finally:
+            conn.close()
     except Exception:  # noqa: BLE001 - 任务库损坏不该拖垮项目列表
         return 0
 

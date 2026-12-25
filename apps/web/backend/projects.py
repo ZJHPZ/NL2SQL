@@ -526,6 +526,12 @@ class ProjectHub:
         if tasks_enabled is None:
             tasks_enabled = _truthy(os.environ.get("NL2SQL_TASKS_ENABLED"))
         self.tasks_enabled = bool(tasks_enabled)
+        # 任务计数 TTL 缓存：避免项目列表每次都为每个项目打开任务库。
+        # 值只在任务增删时失效（invalidate_task_count / task_count_cached）。
+        self._task_counts: dict[str, tuple[float, int]] = {}
+        self._task_count_ttl = float(
+            os.environ.get("NL2SQL_TASK_COUNT_TTL", "5")
+        )
         # M7.5：跨项目管理回调（可调用对象），装配到每个引擎上，
         # 让模型能自然语言增删项目。None = 不启用。
         self.project_manager: Any = None
@@ -613,6 +619,36 @@ class ProjectHub:
             except Exception as exc:  # noqa: BLE001 - 连接失败不阻断项目
                 warnings.append(f"[{source_id}] 元数据抽取失败：{exc}")
         return EngineEntry(project_id, engine=engine, warnings=warnings)
+
+    # ----------------------------------------------------------- 任务计数缓存
+    def task_count_cached(self, project_id: str) -> int | None:
+        """返回未过期的计数缓存；过期/无缓存返回 None。"""
+        pid = _clean(project_id, limit=64) or DEFAULT_PROJECT_ID
+        with self._lock:
+            item = self._task_counts.get(pid)
+        if item is None:
+            return None
+        ts, count = item
+        if time.monotonic() - ts > self._task_count_ttl:
+            with self._lock:
+                self._task_counts.pop(pid, None)
+            return None
+        return count
+
+    def set_task_count_cached(self, project_id: str, count: int) -> None:
+        pid = _clean(project_id, limit=64) or DEFAULT_PROJECT_ID
+        with self._lock:
+            self._task_counts[pid] = (time.monotonic(), int(count))
+
+    def invalidate_task_count(self, project_id: str | None = None) -> None:
+        """任务增删后清掉计数缓存（下次列表重新数）。"""
+        if project_id is None:
+            with self._lock:
+                self._task_counts.clear()
+            return
+        pid = _clean(project_id, limit=64) or DEFAULT_PROJECT_ID
+        with self._lock:
+            self._task_counts.pop(pid, None)
 
     # ----------------------------------------------------------- 变更
     def invalidate(self, project_id: str | None = None) -> None:
