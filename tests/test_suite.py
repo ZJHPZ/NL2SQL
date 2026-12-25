@@ -94,6 +94,8 @@ def test_script(script: str, tmp_path: Path) -> None:
     env = os.environ.copy()
     # 每个脚本独立临时目录，脚本内部还会再建 run/ 子目录
     env["NL2SQL_TEST_TMP"] = str(tmp_path)
+    # 验收脚本自带环境注入（很多断言「无 Key 时降级」），不读项目根 .env
+    env.setdefault("NL2SQL_DOTENV", "0")
     env.setdefault("PYTHONIOENCODING", "utf-8")
     env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
 

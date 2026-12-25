@@ -56,6 +56,7 @@ def main() -> int:
     os.environ["NL2SQL_STATE_DIR"] = os.path.join(work, "state")
     os.environ["NL2SQL_SOURCE_ID"] = "shop"
     os.environ["NL2SQL_PLANNER"] = "rule"        # 不依赖模型，测试可离线跑
+    os.environ["NL2SQL_DOTENV"] = "0"            # 不读项目根 .env（否则「无 Key」断言会失败）
     os.environ.pop("NL2SQL_LLM_API_KEY", None)
     print(f"工作目录: {work}")
     print(f"数据源  : {db}")

@@ -57,7 +57,11 @@ def _load_dotenv() -> None:
     - 缺 `.env` 不报错：个人场景零配置优先，没有模型时核心自动降级为规则规划器。
     - 优先用 `python-dotenv`（支持引号/注释/`export` 前缀等真实写法）；
       未安装时退化为极简解析，保证 Web 后端在任何依赖形态下都能起来。
+    - 设 `NL2SQL_DOTENV=0` 可关掉（验收脚本要「无 Key / 无 .env」的干净环境时用）。
     """
+    if os.environ.get("NL2SQL_DOTENV", "").strip().lower() in (
+            "0", "false", "no", "off"):
+        return
     env_path = PROJECT_ROOT / ".env"
     if not env_path.is_file():
         return
