@@ -303,7 +303,12 @@ export default function App() {
   const [bootError, setBootError] = useState<string | null>(null)
 
   const [question, setQuestion] = useState('')
-  const [now, setNow] = useState('2024-06-30')
+  // 时间锚点默认「最近一天」= 本地今天（用本地时区拼 YYYY-MM-DD，不用 toISOString 的 UTC 日期）
+  const [now, setNow] = useState(() => {
+    const d = new Date()
+    const pad = (n: number) => String(n).padStart(2, '0')
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+  })
   const [busy, setBusy] = useState(false)
   const [data, setData] = useState<QueryResponse | null>(null)
   const [reqError, setReqError] = useState<string | null>(null)
@@ -677,9 +682,10 @@ export default function App() {
       </div>
       <div className="composer-foot">
         <label className="nowfield" htmlFor="now-input"
-               title="相对时间锚点：让「本月/上月」有确定含义，且可复现">
+               title="相对时间锚点（默认今天）：让「本月/上月」有确定含义，且可复现；留空按服务端今天">
           时间锚点
-          <input id="now-input" value={now} onChange={(e) => setNow(e.target.value)} />
+          <input id="now-input" value={now} placeholder="YYYY-MM-DD（留空=今天）"
+                 onChange={(e) => setNow(e.target.value)} />
         </label>
         <span className="composer-hint">Enter 直接查询 · 结果可导出</span>
       </div>
