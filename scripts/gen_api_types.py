@@ -51,7 +51,7 @@ def generate(spec_text: str, out_types: Path) -> None:
             f"缺少 openapi-typescript：{CLI}\n"
             "请先在 apps/web/frontend 下执行 npm install"
         )
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         spec_file = Path(tmp) / "openapi.json"
         spec_file.write_text(spec_text, encoding="utf-8")
         result = subprocess.run(
@@ -81,7 +81,7 @@ def main() -> int:
         stale: list[str] = []
         if not SPEC_PATH.exists() or SPEC_PATH.read_text(encoding="utf-8") != spec_text:
             stale.append(str(SPEC_PATH.relative_to(ROOT)))
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             tmp_types = Path(tmp) / "api-types.ts"
             generate(spec_text, tmp_types)
             expected = tmp_types.read_text(encoding="utf-8")

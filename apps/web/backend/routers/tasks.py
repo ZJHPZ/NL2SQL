@@ -10,7 +10,10 @@
 """
 from __future__ import annotations
 
+import json
 import os
+import time
+from datetime import date, timedelta
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
@@ -18,6 +21,7 @@ from fastapi import APIRouter, HTTPException, Request
 from nl2sql.contracts.pipeline import QueryOutcome
 from nl2sql.errors import NL2SQLError, TaskError
 from nl2sql.guard.write import WriteGuard
+from nl2sql.params import builtin_params, render_params, validate_params
 from nl2sql.tasks import (
     DEFAULT_TASK_FOLDERS,
     MAX_SYNC_ROWS,
@@ -32,9 +36,13 @@ from nl2sql.tasks import (
 from .. import sync_runner, workflow_runner, write_runner
 from ..projects import DEFAULT_PROJECT_ID, ProjectHub
 from ..schemas import (
+    BackfillListResponse,
+    BackfillRequest,
+    BackfillResponse,
     OkResponse,
     SyncCommitRequest,
     SyncCommitResponse,
+    SyncExecRequest,
     SyncInfoResponse,
     SyncPreviewResponse,
     TaskCreateRequest,
@@ -56,6 +64,7 @@ from ..schemas import (
     TaskSummary,
     TaskUpdateRequest,
     WorkflowRunDetailResponse,
+    WorkflowRunRequest,
     WorkflowRunsResponse,
     WorkflowScheduleResponse,
     WorkflowScheduleUpdate,
@@ -67,7 +76,14 @@ from ..schemas import (
     WriteDryRunResponse,
 )
 from ..serializers import outcome_to_response
-from ..task_exec import run_sql_task
+from ..task_exec import (
+    check_task_sql,
+    run_sql_task,
+    task_source_dialect,
+    task_source_schema,
+    task_source_schema_refresh,
+    task_sql_error_code,
+)
 from ..workflow_schedule import next_fire_text, validate_cron
 
 router = APIRouter(prefix="/api", tags=["tasks"])
@@ -109,6 +125,28 @@ def _task_or_404(store: TaskStore, task_id: str):
     return task
 
 
+def _task_guard(hub: ProjectHub, project_id: str, engine: Any,
+                kind: str, source_id: str) -> dict[str, Any]:
+    """保存/更新任务时 SQL 校验（L1 语法 + L2 绑定）用的源上下文。
+
+    - SQL 任务：任务绑定（或默认）数据源 —— 方言 + 快照表结构 + 缺表刷新回调；
+    - 写入任务：项目「写目标」的方言与表结构（写入任务真正执行的地方）；
+    - 工作流/同步/PySpark：不做 SQL 校验，全部为 None。
+    """
+    target = source_id or ""
+    if kind == TASK_KIND_WRITE:
+        meta = _project_meta(hub, project_id)
+        write = meta.get("data_write") or {}
+        target = str(write.get("source_id") or "")
+        if not target:
+            return {"dialect": None, "schema": None, "schema_refresh": None}
+    return {
+        "dialect": task_source_dialect(engine, target),
+        "schema": task_source_schema(engine, target),
+        "schema_refresh": task_source_schema_refresh(engine, target),
+    }
+
+
 def _summary(task: Any) -> dict[str, Any]:
     data = task.to_dict()
     sql = str(data.get("sql") or "")
@@ -143,12 +181,16 @@ def list_tasks(project_id: str, request: Request,
 def create_task(project_id: str, req: TaskCreateRequest,
                 request: Request) -> dict[str, Any]:
     hub = _hub(request)
-    store, _engine = _store_for(hub, project_id)
+    store, engine = _store_for(hub, project_id)
     try:
         task = store.create(
             name=req.name, sql=req.sql, description=req.description,
             tags=req.tags, source_id=req.source_id or "", author="user",
             folder=req.folder, kind=req.kind,
+            # 方言与表结构取自任务将绑定/写入的数据源：L1 语法 + L2 绑定校验
+            **_task_guard(
+                hub, project_id, engine, req.kind, req.source_id or ""
+            ),
         )
     except NL2SQLError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -169,8 +211,13 @@ def get_task(project_id: str, task_id: str, request: Request) -> dict[str, Any]:
 def update_task(project_id: str, task_id: str, req: TaskUpdateRequest,
                 request: Request) -> dict[str, Any]:
     hub = _hub(request)
-    store, _engine = _store_for(hub, project_id)
-    _task_or_404(store, task_id)
+    store, engine = _store_for(hub, project_id)
+    current = _task_or_404(store, task_id)
+    # 校验用的是「更新后」的类型与源方言：本次改了 source_id/kind 就按新的解析
+    effective_source = (
+        req.source_id if req.source_id is not None else current.source_id
+    )
+    effective_kind = req.kind if req.kind is not None else current.kind
     try:
         task = store.update(
             task_id, name=req.name, sql=req.sql,
@@ -178,6 +225,10 @@ def update_task(project_id: str, task_id: str, req: TaskUpdateRequest,
             enabled=req.enabled, note=req.note or "用户编辑",
             author="user", source_id=req.source_id,
             folder=req.folder, kind=req.kind,
+            **_task_guard(
+                hub, project_id, engine, effective_kind,
+                effective_source or "",
+            ),
         )
     except NL2SQLError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -272,8 +323,8 @@ def restore_revision(project_id: str, task_id: str, revision: int,
                      request: Request) -> dict[str, Any]:
     """回滚 = 用旧版本内容生成一个新版本（历史仍可追溯）。"""
     hub = _hub(request)
-    store, _engine = _store_for(hub, project_id)
-    _task_or_404(store, task_id)
+    store, engine = _store_for(hub, project_id)
+    task_now = _task_or_404(store, task_id)
     old = store.get_revision(task_id, revision)
     if old is None:
         raise HTTPException(status_code=404,
@@ -282,6 +333,10 @@ def restore_revision(project_id: str, task_id: str, revision: int,
         task = store.update(
             task_id, sql=old.sql, name=old.name, description=old.description,
             note=f"回滚到版本 v{revision}", author="user",
+            **_task_guard(
+                hub, project_id, engine, task_now.kind,
+                task_now.source_id or "",
+            ),
         )
     except NL2SQLError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -326,17 +381,35 @@ def run_task(project_id: str, task_id: str, req: TaskRunRequest,
         raise HTTPException(status_code=503, detail="查询管线未就绪")
 
     try:
-        engine_id = req.source_id or task.source_id or engine.config.default_source
-        source_id = engine.config.resolve_source(engine_id).source_id
-        outcome = engine.execute_sql(
-            task.sql, source_id=source_id,
-            question=f"任务：{task.name}",
-            notes=["任务执行（只读 SQL，未经语义层校验，口径未验证）"],
-        )
-    except NL2SQLError as exc:
+        rendered_sql = render_params(task.sql, req.params, bizdate=req.bizdate)
+    except TaskError as exc:
         outcome = QueryOutcome(status="error", question=f"任务：{task.name}",
                                sql=task.sql, source_id=task.source_id,
-                               error_code="TASK_ERROR", message=str(exc))
+                               error_code="TASK_PARAM_ERROR", message=str(exc))
+    else:
+        try:
+            engine_id = req.source_id or task.source_id or engine.config.default_source
+            source_id = engine.config.resolve_source(engine_id).source_id
+            # 运行前 L1 语法 + L2 绑定闸：按实际执行源的方言与表结构再判一次
+            # （防旧任务/绕过保存路径的 SQL；缺表时按需刷新一次快照）
+            checked = check_task_sql(engine, rendered_sql, source_id)
+            if not checked.ok:
+                outcome = QueryOutcome(
+                    status="error", question=f"任务：{task.name}",
+                    sql=rendered_sql, source_id=source_id,
+                    error_code=task_sql_error_code(checked),
+                    message=checked.describe(),
+                )
+            else:
+                outcome = engine.execute_sql(
+                    rendered_sql, source_id=source_id,
+                    question=f"任务：{task.name}",
+                    notes=["任务执行（只读 SQL，未经语义层校验，口径未验证）"],
+                )
+        except NL2SQLError as exc:
+            outcome = QueryOutcome(status="error", question=f"任务：{task.name}",
+                                   sql=rendered_sql, source_id=task.source_id,
+                                   error_code="TASK_ERROR", message=str(exc))
     try:
         store.mark_run(task_id, outcome.status)
     except Exception:  # noqa: BLE001 - 记录失败不该覆盖执行结果
@@ -356,12 +429,18 @@ def _workflow_or_400(store: TaskStore, task_id: str):
 
 
 def _start_workflow(store: TaskStore, engine: Any, task,
-                    trigger: str) -> dict[str, Any]:
+                    trigger: str, *, params: dict[str, Any] | None = None,
+                    bizdate: str | None = None) -> dict[str, Any]:
     try:
+        merged_params = dict(params or {})
+        if bizdate:
+            merged_params["bizdate"] = bizdate
+        if merged_params:
+            validate_params(merged_params)
         run = workflow_runner.start(
             store=store, task=task,
             run_sql=lambda sql: run_sql_task(engine, sql),
-            trigger=trigger,
+            trigger=trigger, params=merged_params or None,
         )
     except TaskError as exc:
         message = str(exc)
@@ -376,24 +455,34 @@ def _start_workflow(store: TaskStore, engine: Any, task,
 
 @router.post("/projects/{project_id}/tasks/{task_id}/workflow/run", response_model=WorkflowStartResponse)
 def run_workflow(project_id: str, task_id: str,
-                 request: Request) -> dict[str, Any]:
+                 request: Request,
+                 req: WorkflowRunRequest | None = None) -> dict[str, Any]:
     """手动触发一次工作流：创建实例后立刻返回，前端轮询实例状态。"""
     hub = _hub(request)
     store, engine = _store_for(hub, project_id)
     task = _workflow_or_400(store, task_id)
-    return _start_workflow(store, engine, task, "manual")
+    return _start_workflow(
+        store, engine, task, "manual",
+        params=req.params if req else None,
+        bizdate=req.bizdate if req else None,
+    )
 
 
 @router.post("/projects/{project_id}/tasks/{task_id}/runs/{run_id}/rerun", response_model=WorkflowStartResponse)
 def rerun_workflow(project_id: str, task_id: str, run_id: str,
-                   request: Request) -> dict[str, Any]:
+                   request: Request,
+                   req: WorkflowRunRequest | None = None) -> dict[str, Any]:
     hub = _hub(request)
     store, engine = _store_for(hub, project_id)
     task = _workflow_or_400(store, task_id)
     existing = store.workflow_run(run_id)
     if existing is None or existing.get("task_id") != task_id:
         raise HTTPException(status_code=404, detail=f"运行实例不存在：{run_id}")
-    return _start_workflow(store, engine, task, "rerun")
+    return _start_workflow(
+        store, engine, task, "rerun",
+        params=req.params if req else None,
+        bizdate=req.bizdate if req else None,
+    )
 
 
 @router.get("/projects/{project_id}/tasks/{task_id}/runs", response_model=WorkflowRunsResponse)
@@ -713,6 +802,152 @@ def list_write_audit(project_id: str, request: Request,
     }
 
 
+# ============================================================== 补数（Taier）
+MAX_BACKFILL_DAYS = 31
+
+
+def _date_range(start_date: str, end_date: str) -> list[str]:
+    try:
+        start = date.fromisoformat(str(start_date).strip())
+        end = date.fromisoformat(str(end_date).strip())
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400, detail="日期格式应为 YYYY-MM-DD") from exc
+    if end < start:
+        raise HTTPException(status_code=400, detail="结束日期不能早于开始日期")
+    days = (end - start).days + 1
+    if days > MAX_BACKFILL_DAYS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"补数区间最多 {MAX_BACKFILL_DAYS} 天（本次 {days} 天）",
+        )
+    return [(start + timedelta(days=i)).isoformat() for i in range(days)]
+
+
+def _backfill_sql_once(store: TaskStore, engine: Any, task: Any,
+                       params: dict[str, Any]) -> dict[str, Any]:
+    try:
+        sql = render_params(task.sql, params)
+    except TaskError as exc:
+        return {"status": "error", "rows": 0, "error": str(exc)}
+    result = run_sql_task(
+        engine, sql, source_id=task.source_id or "",
+        question=f"补数任务：{task.name}")
+    store.mark_run(task.task_id,
+                   "ok" if result.get("status") == "ok" else "error")
+    return result
+
+
+def _wait_workflow_run(store: TaskStore, run_id: str,
+                       *, timeout_s: float = 120.0) -> dict[str, Any] | None:
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        run = store.workflow_run(run_id)
+        if run is not None and run.get("status") != "running":
+            return run
+        time.sleep(0.1)
+    return store.workflow_run(run_id)
+
+
+def _backfill_workflow_once(store: TaskStore, engine: Any, task: Any,
+                            params: dict[str, Any],
+                            bizdate: str) -> dict[str, Any]:
+    try:
+        started = _start_workflow(
+            store, engine, task, "backfill", params=params, bizdate=bizdate)
+    except HTTPException as exc:
+        return {"status": "error", "rows": 0, "error": str(exc.detail),
+                "run_id": ""}
+    run_id = str((started.get("run") or {}).get("run_id") or "")
+    run = _wait_workflow_run(store, run_id) or {}
+    ok = run.get("status") == "success"
+    rows = sum(int(step.get("rows") or 0) for step in (run.get("steps") or []))
+    return {
+        "status": "ok" if ok else "error",
+        "rows": rows,
+        "error": "" if ok else str(run.get("error") or "工作流执行失败"),
+        "run_id": run_id,
+    }
+
+
+@router.post("/projects/{project_id}/tasks/{task_id}/backfill",
+             response_model=BackfillResponse)
+def backfill_task(project_id: str, task_id: str, req: BackfillRequest,
+                  request: Request) -> dict[str, Any]:
+    """补数：按业务日期区间逐日执行 SQL 任务或工作流，逐日记录结果。
+
+    每个业务日期注入 ``bizdate``（以及 yyyyMMdd 等派生变量），自定义 params
+    原样透传；支持的任务类型为只读 SQL 任务与工作流任务。
+    """
+    hub = _hub(request)
+    store, engine = _store_for(hub, project_id)
+    task = _task_or_404(store, task_id)
+    if task.kind not in (TASK_KIND_SQL, TASK_KIND_WORKFLOW):
+        raise HTTPException(
+            status_code=400,
+            detail="只有 SQL 任务与工作流任务支持补数",
+        )
+    dates = _date_range(req.start_date, req.end_date)
+    try:
+        custom = validate_params(req.params)
+    except TaskError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not engine.status()["ready"]:
+        raise HTTPException(status_code=503, detail="查询管线未就绪")
+
+    record = store.create_backfill(
+        task, start_date=req.start_date.strip(),
+        end_date=req.end_date.strip(), dates=dates)
+    backfill_id = record["backfill_id"]
+    succeeded = 0
+    failed = 0
+    for bizdate in dates:
+        item_params = dict(custom)
+        item_params["bizdate"] = bizdate
+        started = time.perf_counter()
+        if task.kind == TASK_KIND_SQL:
+            res = _backfill_sql_once(store, engine, task, item_params)
+        else:
+            res = _backfill_workflow_once(
+                store, engine, task, item_params, bizdate)
+        elapsed = int((time.perf_counter() - started) * 1000)
+        ok = res.get("status") == "ok"
+        store.update_backfill_item(
+            backfill_id, bizdate,
+            status="success" if ok else "failed",
+            rows=int(res.get("rows") or 0),
+            error=str(res.get("error") or ""),
+            elapsed_ms=elapsed,
+            run_id=str(res.get("run_id") or ""),
+        )
+        if ok:
+            succeeded += 1
+        else:
+            failed += 1
+    overall = ("success" if failed == 0
+               else ("failed" if succeeded == 0 else "partial"))
+    store.finish_backfill(
+        backfill_id, status=overall, succeeded=succeeded, failed=failed)
+    return {
+        "backfill": store.backfill(backfill_id) or {},
+        "task": _summary(store.get(task_id) or task),
+    }
+
+
+@router.get("/projects/{project_id}/tasks/{task_id}/backfills",
+            response_model=BackfillListResponse)
+def list_backfills(project_id: str, task_id: str, request: Request,
+                   limit: int = 20) -> dict[str, Any]:
+    hub = _hub(request)
+    store, _engine = _store_for(hub, project_id)
+    _task_or_404(store, task_id)
+    return {
+        "task_id": task_id,
+        "backfills": store.list_backfills(
+            task_id, limit=_clamp_limit(limit, 20, 100)),
+    }
+
+
 # ============================================================== 原生同步
 def _sync_or_400(store: TaskStore, task_id: str):
     task = _task_or_404(store, task_id)
@@ -733,33 +968,52 @@ def _sync_config(task: Any) -> dict[str, Any]:
 
 
 def _sync_audit(store: TaskStore, task: Any, config: dict[str, Any],
-                *, status: str, rows: int = 0, error: str = "",
+                *, status: str, rows: int = 0, read_rows: int = 0,
+                dirty_rows: int = 0, elapsed_ms: int = 0, error: str = "",
                 watermark_before: str = "", watermark_after: str = "") -> int:
     return store.record_sync_event(
         task, status=status, mode=config.get("mode", ""),
         source_id=config.get("source_id", ""),
         source_table=config.get("table", ""),
         target_table=config.get("target_table", ""),
-        rows=rows, error=error, watermark_before=watermark_before,
-        watermark_after=watermark_after,
+        rows=rows, read_rows=read_rows, dirty_rows=dirty_rows,
+        elapsed_ms=elapsed_ms, error=error,
+        watermark_before=watermark_before, watermark_after=watermark_after,
     )
+
+
+def _sync_params(req: Any) -> dict[str, str]:
+    """合并 params 与 bizdate 并校验；非法参数直接 400。"""
+    raw = dict(getattr(req, "params", None) or {})
+    bizdate = getattr(req, "bizdate", None)
+    if bizdate:
+        raw["bizdate"] = bizdate
+    try:
+        clean = validate_params(raw)
+        if "bizdate" in clean:
+            builtin_params(clean["bizdate"])   # 校验日期格式
+    except TaskError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return clean
 
 
 @router.post("/projects/{project_id}/tasks/{task_id}/sync/preview", response_model=SyncPreviewResponse)
 def sync_preview(project_id: str, task_id: str,
-                 request: Request) -> dict[str, Any]:
+                 request: Request,
+                 req: SyncExecRequest | None = None) -> dict[str, Any]:
     """预演同步：只读源表、读取目标表现状，不写任何数据。"""
     hub = _hub(request)
     store, engine = _store_for(hub, project_id)
     task = _sync_or_400(store, task_id)
     config = _sync_config(task)
+    params = _sync_params(req)
     target, settings = _write_target(hub, project_id, "", store, allow_mysql=True)
     max_affected = min(int(settings.get("max_affected") or 100), MAX_SYNC_ROWS)
     state = store.sync_state(task_id)
     try:
         result = sync_runner.preview(
             target=target, engine=engine, config=config,
-            state=state, max_affected=max_affected,
+            state=state, max_affected=max_affected, params=params or None,
         )
     except sync_runner.SyncError as exc:
         audit_id = _sync_audit(store, task, config, status="failed",
@@ -778,6 +1032,8 @@ def sync_preview(project_id: str, task_id: str,
     )
     audit_id = _sync_audit(
         store, task, config, status="preview", rows=int(result["rows"]),
+        read_rows=int(result.get("read_rows") or result["rows"]),
+        elapsed_ms=int(result.get("elapsed_ms") or 0),
         watermark_before=result["watermark_before"],
         watermark_after=result["watermark_after"],
     )
@@ -786,8 +1042,11 @@ def sync_preview(project_id: str, task_id: str,
         "preview_id": saved["preview_id"],
         "expires_at": saved["expires_at"],
         "rows": result["rows"],
+        "read_rows": result.get("read_rows", result["rows"]),
         "columns": result["columns"],
         "sample": result["sample"],
+        "mapping": result.get("mapping") or [],
+        "dirty_limit": result.get("dirty_limit", 0),
         "source_id": config["source_id"],
         "source_table": config["table"],
         "target_table": result["target_table"],
@@ -799,13 +1058,14 @@ def sync_preview(project_id: str, task_id: str,
         "audit_id": audit_id,
         "task": _summary(task),
         "max_affected": max_affected,
+        "elapsed_ms": result.get("elapsed_ms", 0),
     }
 
 
 @router.post("/projects/{project_id}/tasks/{task_id}/sync/commit", response_model=SyncCommitResponse)
 def sync_commit(project_id: str, task_id: str, req: SyncCommitRequest,
                 request: Request) -> dict[str, Any]:
-    """凭预演凭据提交：重读源表核对后，在目标 SQLite 单事务里写入。"""
+    """凭预演凭据提交：重读源表核对后，在目标库单事务里写入。"""
     if not req.confirm:
         raise HTTPException(status_code=400,
                             detail="提交前必须显式确认（confirm=true）")
@@ -828,6 +1088,7 @@ def sync_commit(project_id: str, task_id: str, req: SyncCommitRequest,
             detail="任务在预演后又被修改过；请重新预演",
         )
     config = _sync_config(task)
+    params = _sync_params(req)
     try:
         target, settings = _write_target(
             hub, project_id, "", store, allow_mysql=True)
@@ -842,6 +1103,7 @@ def sync_commit(project_id: str, task_id: str, req: SyncCommitRequest,
             max_affected=max_affected,
             expected_rows=int(preview["rows"]),
             expected_watermark_after=str(preview["watermark_after"] or ""),
+            params=params or None,
         )
     except sync_runner.SyncError as exc:
         store.delete_sync_preview(req.preview_id)
@@ -857,17 +1119,28 @@ def sync_commit(project_id: str, task_id: str, req: SyncCommitRequest,
         rows=int(done["rows"]))
     audit_id = _sync_audit(
         store, task, config, status="committed", rows=int(done["rows"]),
+        read_rows=int(done.get("read_rows") or done["rows"]),
+        dirty_rows=int(done.get("dirty_rows") or 0),
+        elapsed_ms=int(done.get("elapsed_ms") or 0),
         watermark_before=str(preview["watermark_before"] or ""),
         watermark_after=str(done["watermark_after"] or ""),
     )
+    if done.get("dirty"):
+        store.record_sync_dirty(
+            task, target_table=done["target_table"],
+            rows=done["dirty"], audit_id=audit_id)
     return {
         "status": "committed",
         "rows": done["rows"],
+        "read_rows": done.get("read_rows", done["rows"]),
+        "dirty_rows": done.get("dirty_rows", 0),
+        "dirty": done.get("dirty") or [],
         "target_rows": done["target_rows"],
         "target_table": done["target_table"],
         "created_table": done["created_table"],
         "watermark_after": done["watermark_after"],
         "audit_id": audit_id,
+        "elapsed_ms": done.get("elapsed_ms", 0),
         "task": _summary(store.get(task_id) or task),
     }
 
@@ -885,5 +1158,7 @@ def sync_info(project_id: str, task_id: str, request: Request,
         "task_id": task_id,
         "state": state,
         "events": store.list_sync_events(
+            task_id=task_id, limit=_clamp_limit(limit, 50, 200)),
+        "dirty": store.list_sync_dirty(
             task_id=task_id, limit=_clamp_limit(limit, 50, 200)),
     }

@@ -69,15 +69,24 @@ def test_specs_and_conditional_registration(work: str) -> None:
     from nl2sql.contracts.tool import CAPABILITIES
 
     names = [cls.spec.name for cls in task_tool_classes()]
-    check(names == ["project.info", "task.list", "task.get",
+    check(names == ["project.info", "project.list", "project.create",
+                    "project.delete", "task.list", "task.get",
                     "task.create", "task.update"],
-          "五类项目/任务工具规格齐全", str(names))
-    for cap in ("project.read", "task.read", "task.write"):
+          "项目/任务工具规格齐全（含 M7.5 项目增删）", str(names))
+    for cap in ("project.read", "project.write", "task.read", "task.write"):
         check(cap in CAPABILITIES, f"能力清单含 {cap}")
 
     cls = {c.spec.name: c for c in task_tool_classes()}
     check(cls["project.info"].spec.requires == ("project.read",),
           "project.info 需要 project.read")
+    check(cls["project.list"].spec.requires == ("project.read",),
+          "project.list 需要 project.read")
+    check(cls["project.create"].spec.kind == "write" and
+          cls["project.create"].spec.requires == ("project.write",),
+          "project.create 是 write 类工具且需要 project.write")
+    check(cls["project.delete"].spec.kind == "write" and
+          cls["project.delete"].spec.requires == ("project.write",),
+          "project.delete 是 write 类工具且需要 project.write")
     check(cls["task.create"].spec.kind == "write",
           "task.create 是 write 类工具（写任务库）")
     check(cls["task.update"].spec.kind == "write",
@@ -96,10 +105,18 @@ def test_specs_and_conditional_registration(work: str) -> None:
     check([t.spec.name for t in only_tasks] ==
           ["task.list", "task.get", "task.create", "task.update"],
           "只有任务库时排除 project.info")
-    # 两者都有 → 五个
+    # 项目信息 + 任务库齐备 → 5 个（未注入项目管理回调，不注册增删工具）
     both = build_task_tools(SimpleNamespace(project_info=lambda: {"name": "p"},
                                             task_store=store))
     check(len(both) == 5, "项目+任务库齐备时注册 5 个工具")
+    # 再注入项目管理回调 → 追加 project.list/create/delete，共 8 个
+    with_mgr = build_task_tools(SimpleNamespace(
+        project_info=lambda: {"name": "p"}, task_store=store,
+        project_manager=lambda *a, **k: {}))
+    check([t.spec.name for t in with_mgr] ==
+          ["project.info", "project.list", "project.create", "project.delete",
+           "task.list", "task.get", "task.create", "task.update"],
+          "注入 project_manager 后注册项目增删工具")
 
 
 def _store(work: str, name: str):

@@ -1,16 +1,17 @@
 /**
  * SQL / PySpark 代码编辑器（CodeMirror 6）。
  *
- * 一期能力：语法高亮、括号/引号自动闭合、行号、撤销重做、
- * 基于数据源表结构的补全（关键字 / 表名 / 列名 / 别名.列）、Ctrl+Enter 保存。
+ * 能力：按任务类型与数据源方言做语法高亮（SQL / Python）、括号/引号自动闭合、
+ * 行号、撤销重做、基于任务绑定数据源表结构的补全（关键字 / 表名 / 列名 / 别名.列）、
+ * 实时 lint（结构规则 + 未知表/未知列波浪线）、Ctrl+Enter 保存。
  *
  * 编辑内容仍由父组件持有（value / onChange），未保存守卫、运行、保存
  * 等业务逻辑全部留在 TasksPanel；这里只负责「好写的编辑器」。
- * 补全数据来自 GET /api/tables（引擎默认数据源，与任务执行保持一致），
+ * 补全数据来自 GET /api/tables?source_id=（任务绑定的数据源，与执行保持一致），
  * 不新增后端接口，也不调用 LLM。
  */
 import { useEffect, useRef } from 'react'
-import { Compartment, EditorState } from '@codemirror/state'
+import { Compartment, EditorState, type Extension } from '@codemirror/state'
 import {
   EditorView,
   keymap,
@@ -44,10 +45,24 @@ import {
   syntaxHighlighting,
   HighlightStyle,
 } from '@codemirror/language'
-import { sql, SQLite, type SQLNamespace } from '@codemirror/lang-sql'
+import {
+  sql,
+  SQLite,
+  MySQL,
+  PostgreSQL,
+  StandardSQL,
+  type SQLDialect,
+  type SQLNamespace,
+} from '@codemirror/lang-sql'
+import { python } from '@codemirror/lang-python'
 import { tags } from '@lezer/highlight'
+import { setDiagnostics } from '@codemirror/lint'
 import type { TableInfo } from '../types'
-import { schemaLinter } from './sqlLint'
+import {
+  schemaLinter,
+  type LintDialect,
+  type LintTaskKind,
+} from './sqlLint'
 
 /**
  * Tab 缩进：用两个空格，而不是 CodeMirror 默认的制表符。
@@ -71,14 +86,36 @@ interface SqlEditorProps {
   value: string
   /** 每次输入回传全文 */
   onChange: (value: string) => void
-  /** 数据源表结构，用于补全；空数组时只补关键字 */
+  /** 任务所在数据源的表结构，用于补全与 lint；空数组时只补关键字/做结构提醒 */
   tables: TableInfo[]
+  /** 编辑内容类型：sql（默认）或 python（PySpark 任务） */
+  language?: 'sql' | 'python'
+  /** 数据源方言：决定 SQL 高亮关键字集合与转义规则 */
+  dialect?: LintDialect
+  /** 任务类型：sql / write / pyspark，决定规则 lint 的允许语句 */
+  taskKind?: LintTaskKind
   /** 可访问名称，例如「SQL 代码」 */
   ariaLabel: string
   /** Ctrl/Cmd+Enter */
   onSave: () => void
   /** Ctrl/Cmd+Shift+F：格式化（由父组件实现，PySpark 任务可不传） */
   onFormat?: () => void
+  /**
+   * 服务端 L1 语法解析返回的位置（保存/运行被拒时由父组件传入）：
+   * 在对应行列画红色波浪线 + 悬浮说明；null 表示清除。
+   */
+  serverIssue?: {
+    line: number
+    col: number | null
+    message: string
+  } | null
+}
+
+function toDialect(name: LintDialect | undefined): SQLDialect {
+  if (name === 'mysql') return MySQL
+  if (name === 'postgres') return PostgreSQL
+  if (name === 'standard') return StandardSQL
+  return SQLite
 }
 
 /** 把表/列元数据转成 CodeMirror 的补全命名空间。 */
@@ -114,11 +151,39 @@ function buildSchema(tables: TableInfo[]): SQLNamespace {
   return schema
 }
 
+/** 按任务类型/方言组装语言扩展（SQL 方言 + lint 或 Python 高亮）。 */
+function buildLanguage(
+  language: 'sql' | 'python' | undefined,
+  taskKind: LintTaskKind | undefined,
+  dialect: LintDialect | undefined,
+  tables: TableInfo[],
+): Extension[] {
+  if (language === 'python' || taskKind === 'pyspark') {
+    // PySpark 任务是 Python 代码：用 Python 语法高亮，不挂 SQL 补全/lint
+    return [python()]
+  }
+  const kind: LintTaskKind = taskKind === 'write' ? 'write' : 'sql'
+  return [
+    sql({
+      dialect: toDialect(dialect),
+      schema: buildSchema(tables),
+      upperCaseKeywords: true,
+    }),
+    schemaLinter(tables, { kind, dialect: dialect ?? 'sqlite' }),
+  ]
+}
+
 /** 暖纸墨线世界的语法高亮：不用花哨多色，靠字重与墨色区分层级。 */
 const paperHighlight = HighlightStyle.define([
   { tag: tags.keyword, color: 'var(--ink)', fontWeight: '600' },
   {
-    tag: [tags.operatorKeyword, tags.definitionKeyword, tags.modifier],
+    tag: [
+      tags.operatorKeyword,
+      tags.definitionKeyword,
+      tags.controlKeyword,
+      tags.moduleKeyword,
+      tags.modifier,
+    ],
     color: 'var(--ink)',
     fontWeight: '600',
   },
@@ -254,9 +319,13 @@ export default function SqlEditor({
   value,
   onChange,
   tables,
+  language = 'sql',
+  dialect = 'sqlite',
+  taskKind = language === 'python' ? 'pyspark' : 'sql',
   ariaLabel,
   onSave,
   onFormat,
+  serverIssue = null,
 }: SqlEditorProps) {
   const hostRef = useRef<HTMLDivElement | null>(null)
   const viewRef = useRef<EditorView | null>(null)
@@ -320,14 +389,9 @@ export default function SqlEditor({
           ...completionKeymap,
           { key: 'Tab', run: insertTwoSpaces, shift: indentLess },
         ]),
-        schemaCompartment.current.of([
-          sql({
-            dialect: SQLite,
-            schema: buildSchema(tables),
-            upperCaseKeywords: true,
-          }),
-          schemaLinter(tables),
-        ]),
+        schemaCompartment.current.of(
+          buildLanguage(language, taskKind, dialect, tables),
+        ),
         paperTheme,
         syntaxHighlighting(paperHighlight),
         EditorView.contentAttributes.of({
@@ -369,21 +433,56 @@ export default function SqlEditor({
     syncingRef.current = false
   }, [value])
 
-  // 表结构加载完成后重配补全与 lint（不重建编辑器，保留文档与历史）。
+  // 表结构 / 任务类型 / 方言变化后重配语言与 lint（不重建编辑器，保留文档与历史）。
   useEffect(() => {
     const view = viewRef.current
     if (!view) return
     view.dispatch({
-      effects: schemaCompartment.current.reconfigure([
-        sql({
-          dialect: SQLite,
-          schema: buildSchema(tables),
-          upperCaseKeywords: true,
-        }),
-        schemaLinter(tables),
-      ]),
+      effects: schemaCompartment.current.reconfigure(
+        buildLanguage(language, taskKind, dialect, tables),
+      ),
     })
-  }, [tables])
+  }, [tables, language, taskKind, dialect])
+
+  // 服务端语法错误的行列 → 编辑器内联标红（只做展示；是否允许保存仍由服务端裁决）。
+  // 用户继续输入后 linter 会重跑并替换这份诊断，不会残留过期的红线。
+  useEffect(() => {
+    const view = viewRef.current
+    if (!view) return
+    if (!serverIssue) {
+      view.dispatch(setDiagnostics(view.state, []))
+      return
+    }
+    const doc = view.state.doc
+    const text = doc.toString()
+    const lineNo = Math.min(Math.max(1, serverIssue.line), doc.lines)
+    const lineInfo = doc.line(lineNo)
+    const col = Math.min(
+      Math.max(1, serverIssue.col ?? 1),
+      Math.max(1, lineInfo.length),
+    )
+    // 解析器给的是出错 token 的位置：把标记扩到整个词（如 fact_order），只标一个字母太扎眼。
+    const isWord = (ch: string) => /[A-Za-z0-9_$]/.test(ch)
+    const at = Math.min(lineInfo.from + col - 1, lineInfo.to)
+    let from = at
+    let to = at
+    if (at < lineInfo.to && isWord(text[at])) {
+      while (from > lineInfo.from && isWord(text[from - 1])) from -= 1
+      while (to < lineInfo.to && isWord(text[to])) to += 1
+    }
+    if (to === from) to = Math.min(from + 1, lineInfo.to)
+    view.dispatch(
+      setDiagnostics(view.state, [
+        {
+          from,
+          to,
+          severity: 'error',
+          message: serverIssue.message,
+          source: '服务端语法校验',
+        },
+      ]),
+    )
+  }, [serverIssue])
 
   return <div className="cm-host" ref={hostRef} />
 }

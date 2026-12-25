@@ -334,6 +334,34 @@ class TaskFolderRenameRequest(BaseModel):
 
 class TaskRunRequest(BaseModel):
     source_id: str | None = None
+    params: dict[str, Any] | None = Field(
+        default=None,
+        description="运行时参数：替换 SQL 里的 ${name} 占位符（如 ${bizdate}）",
+    )
+    bizdate: str | None = Field(
+        default=None, description="业务日期 YYYY-MM-DD（${bizdate} 等内置变量），缺省今天",
+    )
+
+
+class WorkflowRunRequest(BaseModel):
+    params: dict[str, Any] | None = Field(
+        default=None, description="运行时参数：替换步骤 SQL 里的 ${name} 占位符",
+    )
+    bizdate: str | None = Field(
+        default=None, description="业务日期 YYYY-MM-DD，缺省今天",
+    )
+
+
+class BackfillRequest(BaseModel):
+    """补数：按业务日期区间逐日执行任务（Taier FillData 启发）。"""
+
+    start_date: str = Field(..., min_length=10, max_length=10,
+                            description="起始业务日期 YYYY-MM-DD")
+    end_date: str = Field(..., min_length=10, max_length=10,
+                          description="结束业务日期 YYYY-MM-DD（含）")
+    params: dict[str, Any] | None = Field(
+        default=None, description="自定义参数；每个业务日期自动注入 bizdate",
+    )
 
 
 # --------------------------------------------------------------- 受控写（P1）
@@ -358,6 +386,17 @@ class SyncCommitRequest(BaseModel):
 
     preview_id: str = Field(..., min_length=1, max_length=64)
     confirm: bool = Field(default=False, description="必须显式确认才提交")
+    params: dict[str, Any] | None = Field(
+        default=None, description="运行时参数（filters/const 里的 ${name}）",
+    )
+    bizdate: str | None = None
+
+
+class SyncExecRequest(BaseModel):
+    """同步预演的可选请求体：传运行参数（filters 里的 ${bizdate} 等）。"""
+
+    params: dict[str, Any] | None = None
+    bizdate: str | None = None
 
 
 # --------------------------------------------------- 响应模型（阶段 1 T1-3）
@@ -703,6 +742,16 @@ class WorkflowStartResponse(ApiModel):
     task: TaskSummary | None = None
 
 
+class BackfillResponse(ApiModel):
+    backfill: dict[str, Any] = Field(default_factory=dict)
+    task: TaskSummary | None = None
+
+
+class BackfillListResponse(ApiModel):
+    task_id: str
+    backfills: list[dict[str, Any]] = Field(default_factory=list)
+
+
 class WorkflowRunsResponse(ApiModel):
     task_id: str
     running: bool = False
@@ -760,8 +809,11 @@ class SyncPreviewResponse(ApiModel):
     preview_id: str = ""
     expires_at: str = ""
     rows: Any = None
+    read_rows: Any = None
     columns: Any = None
     sample: Any = None
+    mapping: Any = None
+    dirty_limit: Any = None
     source_id: str = ""
     source_table: str = ""
     target_table: str = ""
@@ -773,16 +825,21 @@ class SyncPreviewResponse(ApiModel):
     audit_id: Any = None
     task: TaskSummary | None = None
     max_affected: Any = None
+    elapsed_ms: Any = None
 
 
 class SyncCommitResponse(ApiModel):
     status: str = ""
     rows: Any = None
+    read_rows: Any = None
+    dirty_rows: Any = None
+    dirty: Any = None
     target_rows: Any = None
     target_table: str = ""
     created_table: bool = False
     watermark_after: Any = None
     audit_id: Any = None
+    elapsed_ms: Any = None
     task: TaskSummary | None = None
 
 
@@ -790,3 +847,4 @@ class SyncInfoResponse(ApiModel):
     task_id: str
     state: dict[str, Any] = Field(default_factory=dict)
     events: list[dict[str, Any]] = Field(default_factory=list)
+    dirty: list[dict[str, Any]] = Field(default_factory=list)

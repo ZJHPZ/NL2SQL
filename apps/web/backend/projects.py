@@ -526,6 +526,9 @@ class ProjectHub:
         if tasks_enabled is None:
             tasks_enabled = _truthy(os.environ.get("NL2SQL_TASKS_ENABLED"))
         self.tasks_enabled = bool(tasks_enabled)
+        # M7.5：跨项目管理回调（可调用对象），装配到每个引擎上，
+        # 让模型能自然语言增删项目。None = 不启用。
+        self.project_manager: Any = None
 
     @property
     def default_config(self) -> NL2SQLConfig | None:
@@ -555,6 +558,9 @@ class ProjectHub:
             try:
                 engine = NL2SQL(cfg, llm_provider=self._provider)
                 engine.connect()
+                engine.project_manager = self.project_manager
+                if self.project_manager is not None:
+                    engine.rebuild_toolset()
             except Exception as exc:  # noqa: BLE001 - 失败要能显示在界面上
                 entry = EngineEntry(DEFAULT_PROJECT_ID, error=f"引擎装配失败：{exc}",
                                     warnings=list(self._default_warnings),
@@ -594,6 +600,9 @@ class ProjectHub:
             cfg.credentials = self.store.get_secrets(project_id)
             engine = NL2SQL(cfg, llm_provider=self._provider)
             engine.connect()
+            engine.project_manager = self.project_manager
+            if self.project_manager is not None:
+                engine.rebuild_toolset()
         except (ConfigError, NL2SQLError) as exc:
             return EngineEntry(project_id, error=f"项目配置有误：{exc}")
         except Exception as exc:  # noqa: BLE001

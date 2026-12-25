@@ -291,7 +291,9 @@ def test_source(project_id: str, req: SourceRequest,
         normalized = _normalize_source(raw)
         config = _source_config_from_meta(normalized, project_id=project_id,
                                           semantic_path=None)
-        credentials = {config.source_id: {"password": req.password}} if req.password else {}
+        # resolve_secret 的契约是扁平结构 {"password": ...}；
+        # 传成 {source_id: {...}} 会导致取不到口令而回落到环境变量。
+        credentials = {"password": req.password} if req.password else {}
         adapter = build_adapter(config, credentials=credentials)
     except Exception as exc:  # noqa: BLE001 - 配置问题也按"连接失败"展示
         return {"ok": False, "message": f"配置有误：{exc}", "dialect": "",

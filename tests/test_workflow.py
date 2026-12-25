@@ -132,6 +132,31 @@ def main() -> int:
         check("工作流任务 kind=workflow", task_w.get("kind") == "workflow",
               str(task_w.get("kind")))
 
+        # 画布坐标 ui 是前端布局字段：后端应原样保存、校验/执行时忽略（一期零后端改动）
+        r = client.post(f"/api/projects/{pid}/tasks", json={
+            "name": "带画布坐标的工作流", "kind": "workflow",
+            "sql": _workflow_body([
+                {"key": "s1", "task_id": task_a["task_id"],
+                 "depends_on": [], "ui": {"x": 80, "y": 50}},
+                {"key": "s2", "task_id": task_b["task_id"],
+                 "depends_on": ["s1"], "ui": {"x": 80, "y": 200}},
+            ])})
+        check("带 ui 坐标的工作流可保存（200）", r.status_code == 200,
+              r.text[:200])
+        ui_wf_id = (r.json().get("task") or {}).get("task_id", "")
+        r = client.get(f"/api/projects/{pid}/tasks/{ui_wf_id}")
+        detail_sql = ((r.json().get("task") or {}).get("sql") or "")
+        check("ui 坐标原样保留在任务正文里",
+              '"ui"' in detail_sql and '"x": 80' in detail_sql,
+              detail_sql[:200])
+        r = client.post(
+            f"/api/projects/{pid}/tasks/{ui_wf_id}/workflow/run", json={})
+        assert r.status_code == 200, r.text
+        ui_run = _wait_run(client, pid, ui_wf_id,
+                           r.json()["run"]["run_id"])
+        check("带 ui 坐标的工作流执行成功（后端忽略 ui）",
+              ui_run.get("status") == "success", str(ui_run)[:200])
+
         r = client.post(f"/api/projects/{pid}/tasks", json={
             "name": "环依赖", "kind": "workflow",
             "sql": _workflow_body([

@@ -35,6 +35,8 @@ M2 要加第二个执行器（LangGraph），而循环体里有 7 道护栏
 from __future__ import annotations
 
 import json
+import secrets
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -64,7 +66,7 @@ __all__ = [
 class RunConfig:
     """运行时参数。全部可配——这也是"使用者可自定义智能体细节"的一部分。"""
 
-    max_steps: int = 8
+    max_steps: int = 12
     # 同一工具 + 同参数连续调用超过此数视为打转，强制停止
     max_repeat: int = 2
     # 单步工具超时（秒）；工具内部若自己控制超时，这里只是外层保护
@@ -76,8 +78,18 @@ class RunConfig:
     temperature: float = 0.0
     # 决策输出很短（一个 JSON），但模型有时会先写一段推理再给 JSON，
     # 900 会在长推理时把 JSON 截断。给足余量比省这点 token 划算得多。
-    max_tokens: int = 1400
+    #
+    # deepseek-flash（DeepSeek-V4.1-Flash）默认开思考模式，思考链
+    # （reasoning_content）与最终 JSON **共享同一份 max_tokens 输出预算**，
+    # 1400 会在模型多思考几句时把 JSON 截断（finish_reason=length），
+    # 触发 repair 重问、白白烧掉步数，最终步数跑满报"未收敛"。
+    # 8192 给思考链留足空间，且按实际输出 token 计费、设大不额外花钱。
+    max_tokens: int = 8192
+    # 危险工具（requires_approval=True）的代码级审批：
+    #   * 开关：require_approval_for_writes（默认开）
+    #   * 确认码有效期（秒）：过期需重新发起；确认码一次性，用后即焚
     require_approval_for_writes: bool = True
+    approval_ttl_seconds: float = 300.0
 
     # ---- 容错（借 langchain 的 retry/压缩思路，默认值保守）----
     # 模型调用：只对**瞬态**故障（超时/连接/限流/5xx）重试；认证、参数、
@@ -562,6 +574,10 @@ class AgentCore:
         # 在我们的 1–2 步 / 1.1–7.1 秒预算里不划算，判断留给模型。
         self._skill_brief = skill_brief
         self._on_event = on_event
+        # 危险工具审批挑战：key = session_id|tool|规范化参数，value = {code, expires}。
+        # 只存内存：确认码 5 分钟有效、一次性，进程重启后失效是安全的默认行为。
+        self._approvals: dict[str, dict[str, Any]] = {}
+        self._approvals_lock = threading.Lock()
 
     # ------------------------------------------------------------ 只读属性
     @property
@@ -864,6 +880,10 @@ class AgentCore:
         ))
 
         if result.needs_clarification:
+            if result.needs_approval:
+                notes.append(f"危险操作 {tool_name} 已拦截，等待用户输入确认码")
+                self.emit("guard", rctx=rctx, step=step, rule="approval",
+                          tool=tool_name)
             question = result.question or "需要你补充一点信息"
             state["status"] = "need_clarification"
             state["final"] = question
@@ -1077,6 +1097,70 @@ class AgentCore:
 
 
     # ------------------------------------------------------------ 工具调用
+    def _approval_gate(self, tool: Any, name: str, args: dict[str, Any],
+                       ctx: ToolContext) -> ToolResult | None:
+        """危险工具的代码级审批闸门。
+
+        规则（不依赖提示词自律）：
+        1. `ToolSpec.requires_approval=True` 的工具，首次调用**绝不执行**，
+           而是生成一次性确认码，以澄清问题的形式让用户回复；
+        2. 下一轮只有「确认码出现在**用户本轮真实输入** `ctx.question` 中」才放行——
+           模型自己生成的参数、历史里的旧确认码都不算；
+        3. 确认码一次性（用后即焚）、5 分钟过期，且与「会话 + 工具 + 关键参数」绑定，
+           防止用户确认了 A 却被换成 B；
+        4. `require_approval_for_writes=False` 时整体关闭（仅限测试/受控环境）。
+
+        返回 None 表示放行；否则返回 `needs_clarification` 结果暂停本轮。
+        """
+        if not getattr(tool.spec, "requires_approval", False):
+            return None
+        if not self._config.require_approval_for_writes:
+            return None
+
+        # 只按 schema 声明的参数做指纹：模型若多传了 confirm_code 之类的字段，
+        # 不应让「已发出的确认码」失效（但 project_id 等真实参数变化必须重新确认）。
+        props = (tool.spec.params or {}).get("properties") \
+            if isinstance(tool.spec.params, dict) else None
+        if isinstance(props, dict) and props:
+            key_args = {k: v for k, v in args.items() if k in props}
+        else:
+            key_args = args
+        key = f"{ctx.session_id}|{name}|" + json.dumps(
+            key_args, sort_keys=True, ensure_ascii=False, default=str)
+
+        now = time.time()
+        with self._approvals_lock:
+            # 顺手清理过期挑战，避免内存无限增长
+            for k in [k for k, v in self._approvals.items()
+                      if float(v.get("expires") or 0) <= now]:
+                self._approvals.pop(k, None)
+            rec = self._approvals.get(key)
+            if rec is not None and float(rec.get("expires") or 0) > now:
+                code = str(rec.get("code") or "")
+                if code and code in (ctx.question or ""):
+                    self._approvals.pop(key, None)  # 一次性：用后即焚
+                    return None
+            else:
+                code = str(secrets.randbelow(900000) + 100000)
+                rec = {"code": code,
+                       "expires": now + float(self._config.approval_ttl_seconds)}
+                self._approvals[key] = rec
+
+        args_brief = json.dumps(key_args, ensure_ascii=False, default=str)[:200]
+        ttl_min = max(1, int(self._config.approval_ttl_seconds // 60))
+        return ToolResult(
+            ok=False,
+            needs_clarification=True,
+            needs_approval=True,
+            question=(
+                f"⚠️ 危险操作需要你确认：即将执行 {name}（参数：{args_brief}）。\n"
+                f"如确认执行，请直接回复确认码：{rec['code']}"
+                f"（{ttl_min} 分钟内有效，仅可使用一次）。\n"
+                "如非本人操作，请忽略本消息。"
+            ),
+            options=[str(rec["code"])],
+        )
+
     def invoke(self, name: str, args: dict[str, Any],
                ctx: ToolContext) -> ToolResult:
         """调用工具，并把任何异常收敛成 ToolResult。
@@ -1091,6 +1175,11 @@ class AgentCore:
         tool = self._registry.get(name)
         started = time.perf_counter()
         retries = 0
+        # 危险工具先过审批闸门：未确认前绝不执行，直接返回待确认结果。
+        gate = self._approval_gate(tool, name, args, ctx)
+        if gate is not None:
+            gate.elapsed_ms = int((time.perf_counter() - started) * 1000)
+            return gate
         try:
             if tool.spec.kind == "read" and self._config.tool_max_retries > 0:
                 policy = RetryPolicy(

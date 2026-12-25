@@ -7,6 +7,8 @@
  */
 import type {
   AdminStats,
+  BackfillListResponse,
+  BackfillResponse,
   DriverDownloadResult,
   DriversResponse,
   HistoryItem,
@@ -36,6 +38,7 @@ import type {
   TaskListResponse,
   TaskMoveResult,
   TaskRevisionsResponse,
+  TaskRunParams,
   TaskRunResponse,
   TaskUpdateResult,
   ToolsetInfo,
@@ -141,7 +144,7 @@ async function request<T>(
       return {
         ok: false,
         error: {
-          error: typeof b.error === 'string' ? b.error : `http_${res.status}`,
+          error: typeof b.error === 'string' && b.error ? b.error : '请求失败',
           detail: readableDetail(
             b.detail ?? b.message ?? (body ?? text.slice(0, 300)),
             text.slice(0, 300) || `HTTP ${res.status}`,
@@ -404,6 +407,7 @@ export const api = {
       description?: string
       folder?: string
       kind?: 'sql' | 'pyspark' | 'write' | 'workflow' | 'sync'
+      source_id?: string
     },
   ) =>
     request<TaskCreateResult>(
@@ -427,6 +431,7 @@ export const api = {
       description?: string
       folder?: string
       kind?: 'sql' | 'pyspark' | 'write' | 'workflow' | 'sync'
+      source_id?: string
       note?: string
     },
   ) =>
@@ -461,12 +466,35 @@ export const api = {
       { method: 'POST', body: '{}' },
     ),
 
-  /** 运行任务（只读守卫在服务端；被拒也是 200 + ok:false） */
-  runTask: (projectId: string, taskId: string) =>
+  /** 运行任务（只读守卫在服务端；被拒也是 200 + ok:false）。
+   * 可选传 params / bizdate：替换 SQL 里的 ${name} / ${bizdate} 占位符。 */
+  runTask: (projectId: string, taskId: string, payload: TaskRunParams = {}) =>
     request<TaskRunResponse>(
       `/api/projects/${encodeURIComponent(projectId)}/tasks/` +
         `${encodeURIComponent(taskId)}/run`,
-      { method: 'POST', body: '{}' },
+      { method: 'POST', body: JSON.stringify(payload) },
+    ),
+
+  /** 补数：按业务日期区间逐日执行 SQL 任务或工作流（最多 31 天） */
+  backfillTask: (
+    projectId: string,
+    taskId: string,
+    payload: {
+      start_date: string
+      end_date: string
+      params?: Record<string, unknown>
+    },
+  ) =>
+    request<BackfillResponse>(
+      `/api/projects/${encodeURIComponent(projectId)}/tasks/` +
+        `${encodeURIComponent(taskId)}/backfill`,
+      { method: 'POST', body: JSON.stringify(payload) },
+    ),
+
+  backfills: (projectId: string, taskId: string, limit = 20) =>
+    request<BackfillListResponse>(
+      `/api/projects/${encodeURIComponent(projectId)}/tasks/` +
+        `${encodeURIComponent(taskId)}/backfills?limit=${limit}`,
     ),
 
   /** 把任务挪到另一个文件夹：只改归属，不生成新版本 */
@@ -508,19 +536,28 @@ export const api = {
 
   // ------------------------------------------------------------ 调度编排（P1）
   /** 手动触发一次工作流（后台线程按依赖顺序执行，返回 run_id 供轮询） */
-  runWorkflow: (projectId: string, taskId: string) =>
+  runWorkflow: (
+    projectId: string,
+    taskId: string,
+    payload: TaskRunParams = {},
+  ) =>
     request<WorkflowRunnerResponse>(
       `/api/projects/${encodeURIComponent(projectId)}/tasks/` +
         `${encodeURIComponent(taskId)}/workflow/run`,
-      { method: 'POST', body: '{}' },
+      { method: 'POST', body: JSON.stringify(payload) },
     ),
 
   /** 重跑某次实例（复制同一版工作流定义，trigger=rerun） */
-  rerunWorkflow: (projectId: string, taskId: string, runId: string) =>
+  rerunWorkflow: (
+    projectId: string,
+    taskId: string,
+    runId: string,
+    payload: TaskRunParams = {},
+  ) =>
     request<WorkflowRunnerResponse>(
       `/api/projects/${encodeURIComponent(projectId)}/tasks/` +
         `${encodeURIComponent(taskId)}/runs/${encodeURIComponent(runId)}/rerun`,
-      { method: 'POST', body: '{}' },
+      { method: 'POST', body: JSON.stringify(payload) },
     ),
 
   workflowRuns: (projectId: string, taskId: string, limit = 20) =>
@@ -555,21 +592,34 @@ export const api = {
 
   // ------------------------------------------------------------ 原生同步（P1）
   /** 预演一次同步：事务里读源表算行数/样本，不写目标库 */
-  syncPreview: (projectId: string, taskId: string) =>
+  syncPreview: (
+    projectId: string,
+    taskId: string,
+    payload: TaskRunParams = {},
+  ) =>
     request<SyncPreviewResponse>(
       `/api/projects/${encodeURIComponent(projectId)}/tasks/` +
         `${encodeURIComponent(taskId)}/sync/preview`,
-      { method: 'POST', body: '{}' },
+      { method: 'POST', body: JSON.stringify(payload) },
     ),
 
   /** 确认执行：按预演凭据重读源表，行数/水位一致才写入目标库 */
-  syncCommit: (projectId: string, taskId: string, previewId: string) =>
+  syncCommit: (
+    projectId: string,
+    taskId: string,
+    previewId: string,
+    payload: TaskRunParams = {},
+  ) =>
     request<SyncCommitResponse>(
       `/api/projects/${encodeURIComponent(projectId)}/tasks/` +
         `${encodeURIComponent(taskId)}/sync/commit`,
       {
         method: 'POST',
-        body: JSON.stringify({ preview_id: previewId, confirm: true }),
+        body: JSON.stringify({
+          preview_id: previewId,
+          confirm: true,
+          ...payload,
+        }),
       },
     ),
 

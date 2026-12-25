@@ -24,6 +24,7 @@ from .contracts.source import QueryResult, TableMeta
 from .contracts.storage import StorageBundle
 from .errors import ConfigError, QueryTimeoutError
 from .registry import Registry
+from .sqlcheck import dialect_for_adapter
 
 
 class NL2SQL:
@@ -83,6 +84,11 @@ class NL2SQL:
         # M7：项目任务库（None = 未启用任务工具）。任务库是项目自己的 SQL
         # 资产库，与业务数据源的只读访问是两件事。
         self.task_store: Any = None
+        # M7.5：跨项目管理回调（None = 未启用项目增删工具）。
+        # 由 Web 层注入一个 `(action, **kwargs) -> dict` 的可调用对象，
+        # 封装 ProjectStore 的 list/create/delete；核心层不 import Web 层。
+        # 这样模型才能「自然语言创建/删除项目」，同时保持依赖方向单向。
+        self.project_manager: Any = None
 
     def _default_semantic_model(self) -> Any:
         """装配默认语义模型。**优先用 dbt metrics.yml**。
@@ -394,6 +400,7 @@ class NL2SQL:
             # 项目/任务工具——工具清单与 M7 之前保持一致，旧断言不被动摇。
             task_store=self.task_store,
             project_info=self._project_info if self.task_store is not None else None,
+            project_manager=self.project_manager,
         )
         registered, skipped = 0, []
         disabled_tools = set(self.config.agent.disabled_tools)
@@ -614,6 +621,15 @@ class NL2SQL:
             )
         else:
             lines.append("- 本次运行未启用任务库，不能创建/修改任务。")
+        if self.project_manager is not None:
+            lines.append(
+                "- 项目管理：用户说「新建/创建项目」「删除项目」「我有哪些项目」时，"
+                "用 project.list / project.create / project.delete 操作。"
+                "**创建项目必须先向用户确认数据源**（连 MySQL/Postgres 还是 SQLite，"
+                "以及连接信息），不要凭空假设；删除项目前要跟用户二次确认。"
+                "project.delete 首次调用会被系统拦截并生成一次性确认码，"
+                "必须等用户明确回复确认码后才能再次调用完成删除。"
+            )
         return "\n".join(lines)
 
     # ------------------------------------------------------------ 运行期管理
@@ -866,6 +882,17 @@ class NL2SQL:
         session.source_id = source_id
 
         adapter = self._adapters.get(source_id)
+        # 各数据源的适配器方言：任务工具保存/修改 SQL 时按同一方言做语法解析
+        # （与任务执行一致；"" 键 = 默认源，供未绑定 source_id 的任务使用）
+        source_dialects = {
+            sid: dialect_for_adapter(getattr(cfg, "adapter", ""))
+            for sid, cfg in self.config.sources.items()
+        }
+        try:
+            default_sid = self.config.resolve_source().source_id
+            source_dialects[""] = source_dialects.get(default_sid, "")
+        except Exception:  # noqa: BLE001 - 默认源解析失败不阻塞本轮问答
+            source_dialects[""] = ""
         resources = {
             "semantic_model": self.semantic_model,
             "compiler": self._tool_deps.compiler,
@@ -877,10 +904,16 @@ class NL2SQL:
             "planner": self._pipeline_planner,
             "skill_catalog": self.skill_catalog,
             "max_rows": self.config.safety.max_rows,
+            "source_dialects": source_dialects,
+            # L2 绑定校验的表结构：快照读取 + 缺表时按需刷新（与 Web 壳同一套口径）
+            "source_schemas": self.task_schema,
+            "source_schema_refresh": self.refresh_task_schema,
             # M7：项目/任务工具的资源（未启用任务库时为 None，工具也不会注册）
             "task_store": self.task_store,
             "project_info": (self._project_info
                              if self.task_store is not None else None),
+            # M7.5：跨项目管理回调（None = 未启用项目增删工具）
+            "project_manager": self.project_manager,
         }
 
         def _pipeline(q: str, ctx: Any) -> QueryOutcome:
@@ -989,6 +1022,30 @@ class NL2SQL:
         cfg = self.config.resolve_source(source_id)
         self.connect()
         return self._catalog.tables(cfg.source_id)
+
+    def task_schema(self, source_id: str | None = None) -> dict[str, list[str]]:
+        """任务 SQL 绑定校验用的表结构（``{表: [列...]}``，来自本地快照，不连库）。"""
+        cfg = self.config.resolve_source(source_id)
+        self.connect()
+        return {
+            t.name: [c.name for c in t.columns]
+            for t in self._catalog.tables(cfg.source_id)
+        }
+
+    def refresh_task_schema(self, source_id: str | None = None
+                            ) -> dict[str, list[str]]:
+        """刷新快照后再返回表结构。
+
+        仅由 L2 绑定校验在「快照缺表」时按需调用一次（fingerprint 未变时
+        catalog.refresh 不会重写快照）；不重建知识库/管线，避免保存请求变慢。
+        """
+        cfg = self.config.resolve_source(source_id)
+        self.connect()
+        self._catalog.refresh(cfg.source_id, force=False)
+        return {
+            t.name: [c.name for c in t.columns]
+            for t in self._catalog.tables(cfg.source_id)
+        }
 
     def refresh_snapshot(self, source_id: str | None = None, *,
                          force: bool = False) -> Any:

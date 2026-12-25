@@ -46,7 +46,18 @@ function parse(value: string): ParsedWorkflow {
             .map((d) => d.trim())
             .filter(Boolean)
         : []
-      steps.push({ key, task_id: taskId, depends_on: depends })
+      const rawUi = item.ui as { x?: unknown; y?: unknown } | undefined
+      const uiX = Number(rawUi?.x)
+      const uiY = Number(rawUi?.y)
+      const ui =
+        rawUi && Number.isFinite(uiX) && Number.isFinite(uiY)
+          ? { x: Math.round(uiX), y: Math.round(uiY) }
+          : undefined
+      steps.push(
+        ui
+          ? { key, task_id: taskId, depends_on: depends, ui }
+          : { key, task_id: taskId, depends_on: depends },
+      )
     }
     return { steps, invalid: '' }
   } catch {
@@ -55,7 +66,21 @@ function parse(value: string): ParsedWorkflow {
 }
 
 function serialize(steps: WorkflowStep[]): string {
-  return JSON.stringify({ steps }, null, 2)
+  return JSON.stringify(
+    {
+      steps: steps.map((step) => {
+        const out: WorkflowStep = {
+          key: step.key,
+          task_id: step.task_id,
+          depends_on: [...step.depends_on],
+        }
+        if (step.ui) out.ui = { x: step.ui.x, y: step.ui.y }
+        return out
+      }),
+    },
+    null,
+    2,
+  )
 }
 
 /** 找环（只用于提示；服务端会再判定一次） */

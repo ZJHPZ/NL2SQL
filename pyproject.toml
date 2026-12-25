@@ -19,7 +19,9 @@ dependencies = []
 [project.optional-dependencies]
 # 方言的"语法体检"（可选）：装上就多一道解析告警，没装不影响编译。
 # 编译本身不依赖它——逻辑计划到 SQL 是确定性拼装，不做 AST 改写。
-semantic = ["sqlglot>=23.0", "pyyaml>=6.0"]
+# 版本上限 <31：sqlglot 的优化器/报错文案随版本变化，升级前需跑合法 SQL 回归语料
+# （tests/test_sql_binding.py），避免升级后误杀合法任务。
+semantic = ["sqlglot>=30.41,<31", "pyyaml>=6.0"]
 # MySQL 数据源。直接用 pymysql，不引入 SQLAlchemy：
 # 适配器要的是"执行 + 描述结果"，ORM 那一层只会挡住方言细节（比如 %s 占位符）。
 mysql = ["pymysql>=1.1"]
@@ -29,7 +31,9 @@ postgres = ["psycopg[binary]>=3.1"]
 agent = ["langgraph>=0.2"]
 # 本地 Web 后端。APScheduler 只用来解析/校验 cron 与算下次触发时间；
 # 调度线程本身是几十行的 stdlib threading，不引入完整的调度框架。
-web = ["fastapi>=0.110", "uvicorn[standard]>=0.29", "apscheduler>=3.10"]
+# sqlglot：任务保存/运行前的 L1 语法 + L2 绑定校验（按数据源方言与表结构，
+# 见 nl2sql/sqlcheck.py）；版本上限 <31，原因同上。
+web = ["fastapi>=0.110", "uvicorn[standard]>=0.29", "apscheduler>=3.10", "sqlglot>=30.41,<31"]
 # 开发工具
 dev = ["pytest>=8.0", "pandas>=2.0"]
 

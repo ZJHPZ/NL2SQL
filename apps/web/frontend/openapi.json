@@ -1,6 +1,88 @@
 {
   "components": {
     "schemas": {
+      "BackfillListResponse": {
+        "additionalProperties": true,
+        "properties": {
+          "backfills": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Backfills",
+            "type": "array"
+          },
+          "task_id": {
+            "title": "Task Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "task_id"
+        ],
+        "title": "BackfillListResponse",
+        "type": "object"
+      },
+      "BackfillRequest": {
+        "description": "补数：按业务日期区间逐日执行任务（Taier FillData 启发）。",
+        "properties": {
+          "end_date": {
+            "description": "结束业务日期 YYYY-MM-DD（含）",
+            "maxLength": 10,
+            "minLength": 10,
+            "title": "End Date",
+            "type": "string"
+          },
+          "params": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "自定义参数；每个业务日期自动注入 bizdate",
+            "title": "Params"
+          },
+          "start_date": {
+            "description": "起始业务日期 YYYY-MM-DD",
+            "maxLength": 10,
+            "minLength": 10,
+            "title": "Start Date",
+            "type": "string"
+          }
+        },
+        "required": [
+          "start_date",
+          "end_date"
+        ],
+        "title": "BackfillRequest",
+        "type": "object"
+      },
+      "BackfillResponse": {
+        "additionalProperties": true,
+        "properties": {
+          "backfill": {
+            "additionalProperties": true,
+            "title": "Backfill",
+            "type": "object"
+          },
+          "task": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TaskSummary"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "title": "BackfillResponse",
+        "type": "object"
+      },
       "CacheRefreshResponse": {
         "additionalProperties": true,
         "properties": {
@@ -2004,11 +2086,35 @@
       "SyncCommitRequest": {
         "description": "凭同步预演凭据提交；必须显式确认。",
         "properties": {
+          "bizdate": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bizdate"
+          },
           "confirm": {
             "default": false,
             "description": "必须显式确认才提交",
             "title": "Confirm",
             "type": "boolean"
+          },
+          "params": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "运行时参数（filters/const 里的 ${name}）",
+            "title": "Params"
           },
           "preview_id": {
             "maxLength": 64,
@@ -2033,6 +2139,18 @@
             "default": false,
             "title": "Created Table",
             "type": "boolean"
+          },
+          "dirty": {
+            "title": "Dirty"
+          },
+          "dirty_rows": {
+            "title": "Dirty Rows"
+          },
+          "elapsed_ms": {
+            "title": "Elapsed Ms"
+          },
+          "read_rows": {
+            "title": "Read Rows"
           },
           "rows": {
             "title": "Rows"
@@ -2067,9 +2185,47 @@
         "title": "SyncCommitResponse",
         "type": "object"
       },
+      "SyncExecRequest": {
+        "description": "同步预演的可选请求体：传运行参数（filters 里的 ${bizdate} 等）。",
+        "properties": {
+          "bizdate": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bizdate"
+          },
+          "params": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Params"
+          }
+        },
+        "title": "SyncExecRequest",
+        "type": "object"
+      },
       "SyncInfoResponse": {
         "additionalProperties": true,
         "properties": {
+          "dirty": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Dirty",
+            "type": "array"
+          },
           "events": {
             "items": {
               "additionalProperties": true,
@@ -2103,10 +2259,19 @@
           "columns": {
             "title": "Columns"
           },
+          "dirty_limit": {
+            "title": "Dirty Limit"
+          },
+          "elapsed_ms": {
+            "title": "Elapsed Ms"
+          },
           "expires_at": {
             "default": "",
             "title": "Expires At",
             "type": "string"
+          },
+          "mapping": {
+            "title": "Mapping"
           },
           "max_affected": {
             "title": "Max Affected"
@@ -2120,6 +2285,9 @@
             "default": "",
             "title": "Preview Id",
             "type": "string"
+          },
+          "read_rows": {
+            "title": "Read Rows"
           },
           "rows": {
             "title": "Rows"
@@ -2618,6 +2786,31 @@
       },
       "TaskRunRequest": {
         "properties": {
+          "bizdate": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "业务日期 YYYY-MM-DD（${bizdate} 等内置变量），缺省今天",
+            "title": "Bizdate"
+          },
+          "params": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "运行时参数：替换 SQL 里的 ${name} 占位符（如 ${bizdate}）",
+            "title": "Params"
+          },
           "source_id": {
             "anyOf": [
               {
@@ -3263,6 +3456,37 @@
           }
         },
         "title": "WorkflowRunDetailResponse",
+        "type": "object"
+      },
+      "WorkflowRunRequest": {
+        "properties": {
+          "bizdate": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "业务日期 YYYY-MM-DD，缺省今天",
+            "title": "Bizdate"
+          },
+          "params": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "运行时参数：替换步骤 SQL 里的 ${name} 占位符",
+            "title": "Params"
+          }
+        },
+        "title": "WorkflowRunRequest",
         "type": "object"
       },
       "WorkflowRunsResponse": {
@@ -5551,6 +5775,129 @@
         ]
       }
     },
+    "/api/projects/{project_id}/tasks/{task_id}/backfill": {
+      "post": {
+        "description": "补数：按业务日期区间逐日执行 SQL 任务或工作流，逐日记录结果。\n\n每个业务日期注入 ``bizdate``（以及 yyyyMMdd 等派生变量），自定义 params\n原样透传；支持的任务类型为只读 SQL 任务与工作流任务。",
+        "operationId": "backfill_task_api_projects__project_id__tasks__task_id__backfill_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "title": "Task Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BackfillRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BackfillResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Backfill Task",
+        "tags": [
+          "tasks"
+        ]
+      }
+    },
+    "/api/projects/{project_id}/tasks/{task_id}/backfills": {
+      "get": {
+        "operationId": "list_backfills_api_projects__project_id__tasks__task_id__backfills_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "title": "Task Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 20,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BackfillListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Backfills",
+        "tags": [
+          "tasks"
+        ]
+      }
+    },
     "/api/projects/{project_id}/tasks/{task_id}/move": {
       "post": {
         "description": "把任务移动到另一个文件夹（不生成版本，只改归属）。",
@@ -5940,6 +6287,23 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/WorkflowRunRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Req"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "content": {
@@ -6080,7 +6444,7 @@
     },
     "/api/projects/{project_id}/tasks/{task_id}/sync/commit": {
       "post": {
-        "description": "凭预演凭据提交：重读源表核对后，在目标 SQLite 单事务里写入。",
+        "description": "凭预演凭据提交：重读源表核对后，在目标库单事务里写入。",
         "operationId": "sync_commit_api_projects__project_id__tasks__task_id__sync_commit_post",
         "parameters": [
           {
@@ -6225,6 +6589,23 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/SyncExecRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Req"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "content": {
@@ -6277,6 +6658,23 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/WorkflowRunRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Req"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "content": {

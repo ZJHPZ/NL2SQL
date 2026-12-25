@@ -355,6 +355,8 @@ export interface TaskSummary {
   folder: string
   /** "sql" | "pyspark" | "write" | "workflow" | "sync"；PySpark 任务只能保存/版本，暂不支持运行 */
   kind: string
+  /** 任务运行使用的数据源 id；空串 = 项目默认数据源 */
+  source_id?: string
   status: string
   /** 前若干字符，列表里做一行预览 */
   sql_preview: string
@@ -372,6 +374,8 @@ export interface TaskDetail {
   sql: string
   folder: string
   kind: string
+  /** 任务运行使用的数据源 id；空串 = 项目默认数据源 */
+  source_id?: string
   status: string
   created_by: string
   updated_by: string
@@ -531,6 +535,12 @@ export interface WriteAuditResponse {
 }
 
 // ---------------------------------------------------------------- 调度编排（P1）
+/** 工作流节点的画布坐标（仅界面布局用，后端忽略该字段） */
+export interface WorkflowStepUi {
+  x: number
+  y: number
+}
+
 /** 工作流里的一个步骤：引用一个只读 SQL 任务，按 depends_on 决定先后 */
 export interface WorkflowStep {
   /** 本工作流内唯一，如 s1 / s2；只用于依赖引用 */
@@ -539,6 +549,8 @@ export interface WorkflowStep {
   task_id: string
   /** 依赖的前置步骤 key；空数组 = 可直接开始 */
   depends_on: string[]
+  /** 画布节点坐标（可选；缺省时前端自动布局） */
+  ui?: WorkflowStepUi
 }
 
 /** GET/PUT .../schedule：工作流的 cron 调度配置 */
@@ -575,7 +587,7 @@ export interface WorkflowRun {
   run_id: string
   task_id: string
   project_id: string
-  /** manual | cron | rerun */
+  /** manual | cron | rerun | backfill */
   trigger: string
   /** running | success | failed */
   status: string
@@ -585,6 +597,8 @@ export interface WorkflowRun {
   total_steps: number
   succeeded_steps: number
   failed_steps: number
+  /** 本次实例运行时传入的参数（替换步骤 SQL 里的 ${name}） */
+  params?: Record<string, unknown>
   steps?: WorkflowRunStep[]
 }
 
@@ -611,8 +625,32 @@ export interface WorkflowRunnerResponse {
   task: TaskSummary
 }
 
-// ---------------------------------------------------------------- 原生同步（P1）
-/** 同步任务正文：把源库的一张表搬到项目写目标（SQLite） */
+// ---------------------------------------------------------------- 原生同步（P1/P2）
+/** 字段映射项：字符串=同名列；source/target=重命名；const/target=常量列 */
+export type SyncColumnSpec =
+  | string
+  | { source: string; target?: string }
+  | { const: string | number | boolean; target: string }
+
+export type SyncFilterOp =
+  | 'eq'
+  | 'ne'
+  | 'gt'
+  | 'gte'
+  | 'lt'
+  | 'lte'
+  | 'in'
+  | 'like'
+
+/** 结构化行过滤条件（值可含 ${bizdate} 等参数占位符） */
+export interface SyncFilterSpec {
+  column: string
+  op: SyncFilterOp
+  /** in 条件为数组，其余为标量 */
+  value: unknown
+}
+
+/** 同步任务正文：把源库的一张表搬到项目写目标（SQLite / MySQL 实验库） */
 export interface SyncConfig {
   /** 读源（项目里绑定的数据源，只读连接） */
   source_id: string
@@ -624,6 +662,25 @@ export interface SyncConfig {
   mode: 'full' | 'incremental'
   /** 增量水位列（如 id / updated_at），incremental 必填 */
   watermark?: string
+  /** 可选：字段映射 / 裁剪 / 常量列 */
+  columns?: SyncColumnSpec[]
+  /** 可选：结构化行过滤 */
+  filters?: SyncFilterSpec[]
+  /** 可选：允许跳过的脏数据行数（0 = 严格失败回滚） */
+  dirty_limit?: number
+}
+
+/** 预演返回的列映射（目标列 ← 源列 / 常量） */
+export interface SyncMappingItem {
+  target: string
+  source?: string
+  const?: unknown
+}
+
+/** 提交时被跳过的脏数据行 */
+export interface SyncCommitDirtyRow {
+  row: Record<string, unknown>
+  error: string
 }
 
 /** GET .../sync/info 的累计状态 */
@@ -643,8 +700,12 @@ export interface SyncPreviewResponse {
   preview_id?: string
   expires_at?: string
   rows?: number
+  read_rows?: number
   columns?: string[]
   sample?: Record<string, unknown>[]
+  mapping?: SyncMappingItem[]
+  dirty_limit?: number
+  elapsed_ms?: number
   source_id?: string
   source_table?: string
   target_table?: string
@@ -665,11 +726,15 @@ export interface SyncCommitResponse {
   reason?: string
   rule?: string
   rows?: number
+  read_rows?: number
+  dirty_rows?: number
+  dirty?: SyncCommitDirtyRow[]
   target_rows?: number
   target_table?: string
   created_table?: boolean
   watermark_after?: string
   audit_id?: number
+  elapsed_ms?: number
   task?: TaskSummary
 }
 
@@ -687,9 +752,26 @@ export interface SyncEventEntry {
   /** preview | committed | failed */
   status: string
   rows: number
+  read_rows: number
+  dirty_rows: number
+  elapsed_ms: number
   error: string
   watermark_before: string
   watermark_after: string
+  created_at: string
+}
+
+/** 同步提交时被跳过的脏数据记录（GET .../sync/info 的 dirty） */
+export interface SyncDirtyEntry {
+  dirty_id: number
+  project_id: string
+  task_id: string
+  task_name: string
+  target_table: string
+  audit_id: number
+  row_json: string
+  row: Record<string, unknown>
+  error: string
   created_at: string
 }
 
@@ -697,6 +779,57 @@ export interface SyncInfoResponse {
   task_id: string
   state: SyncState
   events: SyncEventEntry[]
+  dirty: SyncDirtyEntry[]
+}
+
+// ---------------------------------------------------------------- 运行参数 / 补数（Taier 启发）
+/** 运行 SQL 任务 / 工作流 / 同步预演与提交时的可选参数 */
+export interface TaskRunParams {
+  /** 替换正文里的 ${name} 占位符（如 {"city": "北京"}） */
+  params?: Record<string, unknown>
+  /** 业务日期 YYYY-MM-DD（${bizdate} 等内置变量），缺省今天 */
+  bizdate?: string
+}
+
+/** 补数里某一天的执行明细 */
+export interface BackfillItem {
+  backfill_id: string
+  bizdate: string
+  /** pending | success | failed */
+  status: string
+  rows: number
+  error: string
+  elapsed_ms: number
+  run_id: string
+  created_at: string
+}
+
+/** 一次补数记录（按业务日期区间逐日执行） */
+export interface BackfillRecord {
+  backfill_id: string
+  project_id: string
+  task_id: string
+  task_name: string
+  kind: string
+  start_date: string
+  end_date: string
+  /** running | success | failed | partial */
+  status: string
+  total: number
+  succeeded: number
+  failed: number
+  created_at: string
+  items: BackfillItem[]
+}
+
+export interface BackfillResponse {
+  backfill: BackfillRecord
+  task?: TaskSummary
+}
+
+export interface BackfillListResponse {
+  task_id: string
+  backfills: BackfillRecord[]
 }
 
 // ---------------------------------------------------------------- 插件与工具管理

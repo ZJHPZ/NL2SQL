@@ -135,6 +135,43 @@ def main() -> int:
         check("坏路径 → 200 + ok:false",
               r.status_code == 200 and r.json().get("ok") is False, r.text[:200])
 
+        # 回归：测试连接必须把用户填的口令传给适配器。
+        # resolve_secret 的契约是扁平 {"password": ...}；曾误传
+        # {source_id: {"password": ...}}，导致取不到口令而回落环境变量。
+        from apps.web.backend.routers import projects as projects_router
+
+        captured: dict = {}
+
+        class _ProbeAdapter:
+            def test_connection(self):
+                pass
+
+            def introspect(self, include_comments=True):
+                return []
+
+            def close(self):
+                pass
+
+        orig_build = projects_router.build_adapter
+
+        def _fake_build(cfg, credentials=None, **kwargs):
+            captured["credentials"] = credentials
+            return _ProbeAdapter()
+
+        projects_router.build_adapter = _fake_build
+        try:
+            r = client.post(f"/api/projects/{pid}/sources/test", json={
+                "source_id": "my", "adapter": "mysql", "host": "127.0.0.1",
+                "port": 3306, "user": "root", "database": "nl2sql_golden",
+                "password": "s3cret"})
+            payload = r.json()
+            check("测试连接把口令传给适配器（扁平结构）",
+                  payload.get("ok") is True
+                  and captured.get("credentials") == {"password": "s3cret"},
+                  f"captured={captured.get('credentials')!r} body={payload}")
+        finally:
+            projects_router.build_adapter = orig_build
+
         r = client.get(f"/api/projects/{pid}/sources/shop/tables")
         check("表结构接口", r.status_code == 200
               and len(r.json().get("tables") or []) > 0, r.text[:200])
@@ -174,12 +211,20 @@ def main() -> int:
               payload.get("task", {}).get("last_status") == "ok",
               str(payload.get("task"))[:200])
 
-        # 执行失败路径：列不存在 → HTTP 200 + status=error
+        # 坏列在保存时就被 L2 绑定校验拦住（不再能存进任务库）
         r = client.post(f"/api/projects/{pid}/tasks", json={
             "name": "坏列任务", "sql": "SELECT no_such_column FROM fact_order"})
+        check("坏列 SQL 保存被拒（400 + 列不存在）",
+              r.status_code == 400 and "列不存在：no_such_column" in r.text,
+              r.text[:200])
+
+        # 执行失败路径：绑定合法、但数据库运行时报错 → HTTP 200 + status=error
+        r = client.post(f"/api/projects/{pid}/tasks", json={
+            "name": "运行时失败任务", "sql": "SELECT abs(-9223372036854775808) AS x"})
+        assert r.status_code == 200, r.text[:200]
         bad_tid = r.json()["task"]["task_id"]
         r = client.post(f"/api/projects/{pid}/tasks/{bad_tid}/run", json={})
-        check("坏 SQL 执行 → 200 + error 状态",
+        check("运行时错误 → 200 + error 状态",
               r.status_code == 200 and r.json().get("status") in ("error", "invalid_sql"),
               r.text[:300])
 

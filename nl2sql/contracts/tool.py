@@ -58,6 +58,7 @@ CAPABILITIES: dict[str, str] = {
     # M7 数据开发工作台：项目与任务。**任务写的是项目自己的任务库，
     # 不是业务数据源**——source.write 仍然没有实现，写业务库不在能力范围内。
     "project.read": "读取当前项目信息（名称、描述、数据源、任务概况）",
+    "project.write": "创建/删除项目（写项目定义文件，删除前需用户二次确认）",
     "task.read": "读取项目内的 SQL 任务与版本历史",
     "task.write": "创建/修改项目内的 SQL 任务（只写任务库，需用户确认后执行）",
 }
@@ -131,6 +132,8 @@ class ToolResult:
     needs_clarification: bool = False
     question: str = ""
     options: list[str] = field(default_factory=list)
+    # 是否因「危险操作审批」被拦下（由 AgentCore 的审批闸门置 True）
+    needs_approval: bool = False
 
     def to_observation(self) -> str:
         """渲染成回灌给模型的**观察文本**。

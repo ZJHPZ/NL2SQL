@@ -58,7 +58,7 @@ def test_config_file(work: str) -> None:
     check(s.loop == {} and s.disabled_tools == [],
           "文件不存在时返回空设置（不报错）", s.describe())
     merged = apply_to_agent_config(AgentConfig(), s)
-    check(merged.max_steps == 8, "合并空设置后仍是代码默认",
+    check(merged.max_steps == 12, "合并空设置后仍是代码默认",
           str(merged.max_steps))
 
     # 2) 写回 + 读回
@@ -90,7 +90,7 @@ def test_config_file(work: str) -> None:
     check(merged2.capabilities == ("semantic.read", "source.read"), "能力已合并")
     check(merged2.prompt_files.get("decision") == "prompts/decision.md",
           "Prompt 映射已合并")
-    check(base.max_steps == 8 and base.disabled_tools == (),
+    check(base.max_steps == 12 and base.disabled_tools == (),
           "★ 原配置对象未被修改（不可变数据）")
 
     # 4) 非法值必须报明确错误，不能静默忽略

@@ -218,7 +218,7 @@ def render_config_toml(settings: dict[str, Any]) -> str:
         "[loop]",
         "# agent 循环参数：控制「最多试几步」与「打转几次就停」",
         "# 调大更执着但也更慢更贵；调小更省钱但可能半途放弃",
-        f"max_steps = {int(loop.get('max_steps', 8))}",
+        f"max_steps = {int(loop.get('max_steps', 12))}",
         f"max_repeat = {int(loop.get('max_repeat', 2))}",
         f"temperature = {float(loop.get('temperature', 0.0))}",
         "",

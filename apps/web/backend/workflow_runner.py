@@ -12,10 +12,13 @@
 """
 from __future__ import annotations
 
+import json
 import threading
+import time
 from typing import Any, Callable
 
 from nl2sql.errors import TaskError
+from nl2sql.params import render_params
 from nl2sql.tasks import (
     TASK_KIND_SQL,
     Task,
@@ -55,7 +58,8 @@ def resolve_steps(store: TaskStore, task: Task) -> list[dict[str, Any]]:
 
 
 def start(*, store: TaskStore, task: Task, run_sql: RunSql,
-          trigger: str = "manual") -> dict[str, Any]:
+          trigger: str = "manual",
+          params: dict[str, Any] | None = None) -> dict[str, Any]:
     """创建并后台执行一个实例；已有实例在跑则抛 TaskError。"""
     with _lock:
         if task.task_id in _running:
@@ -65,11 +69,14 @@ def start(*, store: TaskStore, task: Task, run_sql: RunSql,
             raise TaskError(
                 f"该工作流已有实例在运行（{existing['run_id']}），请稍后再试")
         steps = resolve_steps(store, task)
-        run = store.create_workflow_run(task, trigger=trigger, steps=steps)
+        params_json = (json.dumps(params, ensure_ascii=False)
+                       if params else "")
+        run = store.create_workflow_run(
+            task, trigger=trigger, steps=steps, params_json=params_json)
         _running.add(task.task_id)
     thread = threading.Thread(
         target=_execute,
-        args=(store, task, steps, run["run_id"], run_sql),
+        args=(store, task, steps, run["run_id"], run_sql, params or {}),
         name=f"workflow-{run['run_id']}",
         daemon=True,
     )
@@ -78,7 +85,8 @@ def start(*, store: TaskStore, task: Task, run_sql: RunSql,
 
 
 def _execute(store: TaskStore, task: Task, steps: list[dict[str, Any]],
-             run_id: str, run_sql: RunSql) -> None:
+             run_id: str, run_sql: RunSql,
+             params: dict[str, Any] | None = None) -> None:
     statuses: dict[str, str] = {step["key"]: "pending" for step in steps}
     failed_key = ""
     failed_error = ""
@@ -100,7 +108,13 @@ def _execute(store: TaskStore, task: Task, steps: list[dict[str, Any]],
                     "error": "引用的任务已删除",
                 }
             else:
-                result = run_sql(target.sql)
+                try:
+                    rendered = render_params(target.sql, params)
+                except TaskError as exc:
+                    result = {"status": "error", "rows": 0,
+                              "error": f"参数替换失败：{exc}"}
+                else:
+                    result = run_sql(rendered)
             if result.get("status") == "ok":
                 store.update_workflow_step(
                     run_id, step["key"], status="success",
@@ -132,8 +146,23 @@ def _execute(store: TaskStore, task: Task, steps: list[dict[str, Any]],
             status = "success"
             error = ""
         try:
-            store.finish_workflow_run(run_id, status=status, error=error)
-            store.mark_run(task.task_id, status)
+            _finalize_run(store, task.task_id, run_id, status=status, error=error)
         finally:
             with _lock:
                 _running.discard(task.task_id)
+
+
+def _finalize_run(store: TaskStore, task_id: str, run_id: str, *,
+                  status: str, error: str) -> None:
+    """收尾写库带少量重试：Windows 上 SQLite 偶发瞬时错误不应让实例卡在 running。"""
+    last_exc: Exception | None = None
+    for attempt in range(3):
+        try:
+            store.finish_workflow_run(run_id, status=status, error=error)
+            store.mark_run(task_id, status)
+            return
+        except Exception as exc:  # noqa: BLE001 - 重试后仍失败再抛出
+            last_exc = exc
+            time.sleep(0.05 * (attempt + 1))
+    if last_exc is not None:
+        raise last_exc

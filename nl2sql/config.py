@@ -136,7 +136,7 @@ class AgentConfig:
     allow_freeform: bool = True            # 语义层未覆盖时是否自由生成（并标注未验证口径）
 
     # ---- agent 循环参数（都属于"使用者可自定义智能体细节"的一部分）----
-    max_steps: int = 8                     # 单轮最多几步工具调用
+    max_steps: int = 12                    # 单轮最多几步工具调用
     max_repeat: int = 2                    # 同一调用重复超过此数视为打转
     temperature: float = 0.0
 
@@ -159,9 +159,10 @@ class AgentConfig:
         "semantic.read", "source.read", "knowledge.read",
         "knowledge.write", "cache.read", "cache.write",
         "session.read", "session.write", "llm.invoke", "clarify.ask",
-        # M7 项目与任务：project.read 读项目信息；task.read/task.write 读写
-        # **项目自己的任务库**（保存只读 SQL），不写业务数据源。
-        "project.read", "task.read", "task.write",
+        # M7 项目与任务：project.read 读项目信息；project.write 增删项目
+        # （写项目定义文件）；task.read/task.write 读写**项目自己的任务库**
+        # （保存只读 SQL），不写业务数据源。
+        "project.read", "project.write", "task.read", "task.write",
     )
 
     # ---- 插件 ----

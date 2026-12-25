@@ -17,15 +17,19 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import { api } from '../api'
 import type {
+  BackfillRecord,
   DataWriteSettings,
   ResultPayload,
   SourceOut,
+  SyncCommitResponse,
+  SyncDirtyEntry,
   SyncEventEntry,
   SyncPreviewResponse,
   SyncState,
   TableInfo,
   TaskDetailResponse,
   TaskFolder,
+  TaskRunParams,
   TaskRunResponse,
   TaskRunResultPayload,
   TaskSummary,
@@ -38,13 +42,29 @@ import { ResultTable } from './ResultTable'
 
 /** CodeMirror 只在打开任务时才需要，单独拆 chunk 不拖慢首屏。 */
 const SqlEditor = lazy(() => import('./SqlEditor'))
-/** 工作流步骤编辑器同理：只有打开工作流任务才加载。 */
-const WorkflowEditor = lazy(() => import('./WorkflowEditor'))
+/** 工作流可视化编辑器（画布 + 列表切换）：只有打开工作流任务才加载。 */
+const WorkflowCanvasEditor = lazy(() => import('./workflow/WorkflowCanvasEditor'))
 /** 同步配置表单：只有打开同步任务才加载。 */
 const SyncEditor = lazy(() => import('./SyncEditor'))
 
 const errText = (r: { error: { error: string; detail: string } }) =>
   `${r.error.error}: ${r.error.detail}`
+
+/**
+ * 从服务端语法校验文案里提取行列（「…第 1 行第 25 列…」），
+ * 供编辑器内联标红；解析不到（如引号未闭合这类无位置错误）返回 null。
+ */
+function parseSqlIssue(
+  text: string,
+): { line: number; col: number | null; message: string } | null {
+  const match = /第\s*(\d+)\s*行(?:第\s*(\d+)\s*列)?/.exec(text)
+  if (!match) return null
+  return {
+    line: Number(match[1]),
+    col: match[2] ? Number(match[2]) : null,
+    message: text,
+  }
+}
 
 const KIND_LABEL: Record<string, string> = {
   sql: 'SQL 查询',
@@ -60,7 +80,7 @@ const KIND_HINT: Record<string, string> = {
   write: '仅单表 INSERT / UPDATE / DELETE，必须带 WHERE；先预演，确认后提交',
   workflow:
     '按步骤依赖顺序执行只读 SQL 任务；支持手动触发与 cron 调度，失败即停',
-  sync: '把源库一张表搬到项目写目标（SQLite 测试库或 MySQL 实验库）：全量或按水位列增量；先预演，确认后提交',
+  sync: '把源库一张表搬到项目写目标（SQLite 测试库或 MySQL 实验库）：全量或按水位列增量，可选字段映射/过滤/脏数据容错；先预演，确认后提交',
 }
 
 /** 实例状态 → 中文 / 徽标 */
@@ -86,6 +106,7 @@ function runStatusBadge(status: string): string {
 function triggerLabel(trigger: string): string {
   if (trigger === 'cron') return '定时'
   if (trigger === 'rerun') return '重跑'
+  if (trigger === 'backfill') return '补数'
   return '手动'
 }
 
@@ -109,6 +130,86 @@ function fmtWhen(raw: string): string {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(
     date.getDate(),
   )} ${pad(date.getHours())}:${pad(date.getMinutes())}`
+}
+
+function todayStr(): string {
+  const d = new Date()
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+}
+
+const BACKFILL_STATUS_LABEL: Record<string, string> = {
+  running: '执行中',
+  success: '成功',
+  failed: '失败',
+  partial: '部分失败',
+  pending: '等待',
+}
+
+function backfillBadge(status: string): string {
+  if (status === 'success') return 'badge badge-ok'
+  if (status === 'failed') return 'badge badge-warn'
+  if (status === 'partial') return 'badge badge-write'
+  return 'badge'
+}
+
+/** 一次补数记录：区间 + 逐日结果明细（Taier FillData 启发）。 */
+function BackfillRecordView({ record }: { record: BackfillRecord }) {
+  return (
+    <div className="backfill-record">
+      <div className="backfill-record-head">
+        <span className={backfillBadge(record.status)}>
+          {BACKFILL_STATUS_LABEL[record.status] ?? record.status}
+        </span>
+        <span className="mono">
+          {record.start_date} ~ {record.end_date}
+        </span>
+        <span className="meta mono">
+          {record.succeeded}/{record.total} 天成功
+          {record.failed > 0 ? ` · ${record.failed} 天失败` : ''}
+        </span>
+        <span className="spacer" />
+        <span className="meta mono">
+          {fmtWhen(record.created_at)} · {record.backfill_id}
+        </span>
+      </div>
+      <div className="write-diff-scroll">
+        <table className="write-audit-table">
+          <thead>
+            <tr>
+              <th>业务日期</th>
+              <th>状态</th>
+              <th>行数</th>
+              <th>耗时</th>
+              <th>实例 / 原因</th>
+            </tr>
+          </thead>
+          <tbody>
+            {record.items.map((item) => (
+              <tr key={item.bizdate}>
+                <td className="mono">{item.bizdate}</td>
+                <td>
+                  <span className={backfillBadge(item.status)}>
+                    {BACKFILL_STATUS_LABEL[item.status] ?? item.status}
+                  </span>
+                </td>
+                <td className="mono">{item.rows}</td>
+                <td className="mono">
+                  {item.elapsed_ms ? `${item.elapsed_ms} ms` : '—'}
+                </td>
+                <td
+                  className="mono write-audit-sql"
+                  title={item.error || item.run_id}
+                >
+                  {item.error || item.run_id || '—'}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  )
 }
 /** 任务返回值补成 ResultTable 认识的 ResultPayload。 */
 function toResultPayload(r: TaskRunResultPayload): ResultPayload {
@@ -518,7 +619,7 @@ export function TasksPanel({
   const [sideQuery, setSideQuery] = useState('')
   /** 底部面板：null = 收起。 */
   const [bottom, setBottom] = useState<
-    'run' | 'history' | 'info' | 'audit' | 'schedule' | null
+    'run' | 'history' | 'info' | 'audit' | 'schedule' | 'backfill' | null
   >('run')
   /** 编辑器补全用的数据源表结构（引擎默认库，与任务执行同一源）。 */
   const [editorTables, setEditorTables] = useState<TableInfo[]>([])
@@ -547,6 +648,12 @@ export function TasksPanel({
   const [saveBusy, setSaveBusy] = useState(false)
   const [saveMsg, setSaveMsg] = useState<string | null>(null)
   const [saveError, setSaveError] = useState<string | null>(null)
+  /** 服务端 L1 语法解析报回的行列位置：编辑器内联标红用 */
+  const [saveIssue, setSaveIssue] = useState<{
+    line: number
+    col: number | null
+    message: string
+  } | null>(null)
   const [moveBusy, setMoveBusy] = useState(false)
 
   // 运行
@@ -588,6 +695,26 @@ export function TasksPanel({
   const [syncEvents, setSyncEvents] = useState<SyncEventEntry[] | null>(null)
   const [syncInfoBusy, setSyncInfoBusy] = useState(false)
   const [syncInfoError, setSyncInfoError] = useState<string | null>(null)
+  const [syncDirty, setSyncDirty] = useState<SyncDirtyEntry[]>([])
+  const [syncCommitResult, setSyncCommitResult] =
+    useState<SyncCommitResponse | null>(null)
+
+  // 运行参数（${bizdate} / ${name} 占位符）与补数（Taier 启发）
+  const [runParams, setRunParams] = useState('')
+  const [runBizdate, setRunBizdate] = useState('')
+  const [bfOpen, setBfOpen] = useState(false)
+  const [bfStart, setBfStart] = useState('')
+  const [bfEnd, setBfEnd] = useState('')
+  const [bfBusy, setBfBusy] = useState(false)
+  const [bfError, setBfError] = useState<string | null>(null)
+  const [bfResult, setBfResult] = useState<BackfillRecord | null>(null)
+  const [backfillHistory, setBackfillHistory] = useState<
+    BackfillRecord[] | null
+  >(null)
+  const [backfillHistBusy, setBackfillHistBusy] = useState(false)
+  const [backfillHistError, setBackfillHistError] = useState<string | null>(
+    null,
+  )
 
   // 新建任务对话框
   const [newTask, setNewTask] = useState<{ folder: string } | null>(null)
@@ -677,20 +804,26 @@ export function TasksPanel({
     setSyncResult(null)
     setSyncState(null)
     setSyncEvents(null)
+    setSyncDirty([])
+    setSyncCommitResult(null)
+    setRunParams('')
+    setRunBizdate('')
+    setBfOpen(false)
+    setBfStart('')
+    setBfEnd('')
+    setBfError(null)
+    setBfResult(null)
+    setBackfillHistory(null)
+    setBackfillHistError(null)
     setSyncInfoError(null)
     void refreshAll()
   }, [isDefaultProject, projectId, refreshAll])
 
-  // 同步编辑器要选"读源"与目标写库：项目详情里带 sources 与 data_write。
+  // 项目详情：同步编辑器要选读源/写目标；SQL 编辑器要按任务绑定的数据源取表结构。
   useEffect(() => {
-    if (isDefaultProject) {
-      setProjectMeta(null)
-      return
-    }
     let alive = true
     void api.getProject(projectId).then((r) => {
-      if (!alive) return
-      if (!r.ok) return
+      if (!alive || !r.ok) return
       setProjectMeta({
         sources: r.data.sources ?? [],
         data_write: r.data.data_write,
@@ -699,20 +832,33 @@ export function TasksPanel({
     return () => {
       alive = false
     }
-  }, [isDefaultProject, projectId])
+  }, [projectId])
 
-  // 补全数据：/api/tables 不带 source_id 就是引擎默认数据源，
-  // 与「运行任务」时后端选择的源一致；失败就静默降级成只补关键字。
+  // 补全/lint 数据：按当前任务绑定的数据源取表结构（source_id 为空 = 默认源），
+  // 与运行任务时后端选择的源一致；失败静默降级成只补关键字/只做结构 lint。
+  const taskSourceId = detail?.task.source_id || ''
   useEffect(() => {
+    if (!detail) {
+      setEditorTables([])
+      return
+    }
     let alive = true
-    void api.tables().then((r) => {
+    setEditorTables([])
+    void api.tables(taskSourceId || undefined).then((r) => {
       if (!alive || !r.ok) return
       setEditorTables(r.data)
     })
     return () => {
       alive = false
     }
-  }, [projectId])
+    // detail 只在打开/保存/切换任务时整体变化；这里按任务身份与来源源刷新
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [projectId, detail?.task.task_id, detail?.task.kind, taskSourceId])
+
+  // 切换任务时清掉上一个任务留下的服务端语法标红，避免标到新任务文本上。
+  useEffect(() => {
+    setSaveIssue(null)
+  }, [detail?.task.task_id])
 
   // ------------------------------------------------------------ 调度编排数据
   /** 拉实例列表；返回 running 让调用方决定继续轮询还是收手。 */
@@ -761,7 +907,24 @@ export function TasksPanel({
       }
       setSyncState(r.data.state)
       setSyncEvents(r.data.events ?? [])
+      setSyncDirty(r.data.dirty ?? [])
       return r.data
+    },
+    [projectId],
+  )
+
+  // 补数历史（进入「补数」标签时拉一次）。
+  const loadBackfills = useCallback(
+    async (taskId: string) => {
+      setBackfillHistBusy(true)
+      setBackfillHistError(null)
+      const r = await api.backfills(projectId, taskId, 20)
+      setBackfillHistBusy(false)
+      if (!r.ok) {
+        setBackfillHistError(errText(r))
+        return
+      }
+      setBackfillHistory(r.data.backfills ?? [])
     },
     [projectId],
   )
@@ -797,7 +960,16 @@ export function TasksPanel({
       setSyncResult(null)
       setSyncState(null)
       setSyncEvents(null)
+      setSyncDirty([])
+      setSyncCommitResult(null)
       setSyncInfoError(null)
+      setRunParams('')
+      setRunBizdate('')
+      setBfOpen(false)
+      setBfError(null)
+      setBfResult(null)
+      setBackfillHistory(null)
+      setBackfillHistError(null)
       setBottom('run')
       setSaveMsg(null)
       setSaveError(null)
@@ -946,6 +1118,7 @@ export function TasksPanel({
     }
     setSaveBusy(true)
     setSaveError(null)
+    setSaveIssue(null)
     setSaveMsg(null)
     const payload: {
       name: string
@@ -961,9 +1134,12 @@ export function TasksPanel({
     const r = await api.updateTask(projectId, tid, payload)
     setSaveBusy(false)
     if (!r.ok) {
-      setSaveError(errText(r))
+      const message = errText(r)
+      setSaveError(message)
+      setSaveIssue(parseSqlIssue(message))
       return false
     }
+    setSaveIssue(null)
     setSaveMsg(`已保存为 v${r.data.revision}`)
     setSqlDirty(false)
     setNote('')
@@ -973,6 +1149,31 @@ export function TasksPanel({
     await reloadDetail()
     await loadList()
     return true
+  }
+
+  /** 解析「运行参数」输入：自定义 JSON 参数 + 业务日期。 */
+  const buildRunParams = (): { payload: TaskRunParams; error: string | null } => {
+    const payload: TaskRunParams = {}
+    const text = runParams.trim()
+    if (text) {
+      try {
+        const parsed = JSON.parse(text) as unknown
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          return {
+            payload,
+            error: '运行参数必须是 JSON 对象，例如 {"city": "北京"}',
+          }
+        }
+        payload.params = parsed as Record<string, unknown>
+      } catch (err) {
+        return {
+          payload,
+          error: `运行参数不是合法 JSON：${err instanceof Error ? err.message : String(err)}`,
+        }
+      }
+    }
+    if (runBizdate.trim()) payload.bizdate = runBizdate.trim()
+    return { payload, error: null }
   }
 
   const runTask = async () => {
@@ -991,10 +1192,15 @@ export function TasksPanel({
       setRunError('SQL 改动还没保存，运行的是已保存的版本')
       return
     }
+    const parsed = buildRunParams()
+    if (parsed.error) {
+      setRunError(parsed.error)
+      return
+    }
     setRunBusy(true)
     setRunError(null)
     setRunResult(null)
-    const r = await api.runTask(projectId, detail.task.task_id)
+    const r = await api.runTask(projectId, detail.task.task_id, parsed.payload)
     setRunBusy(false)
     if (!r.ok) {
       setRunError(errText(r))
@@ -1002,6 +1208,8 @@ export function TasksPanel({
     }
     setRunResult(r.data)
     setBottom('run')
+    // 服务端运行前语法闸拒绝时给出同样的内联标红（其他错误解析不到行列则清除）
+    setSaveIssue(parseSqlIssue(r.data.message || ''))
     await loadList()
   }
 
@@ -1084,10 +1292,20 @@ export function TasksPanel({
       setRunError('同步配置改动还没保存，预演的是已保存的版本')
       return
     }
+    const parsed = buildRunParams()
+    if (parsed.error) {
+      setRunError(parsed.error)
+      return
+    }
     setSyncBusy(true)
     setRunError(null)
     setSyncResult(null)
-    const r = await api.syncPreview(projectId, detail.task.task_id)
+    setSyncCommitResult(null)
+    const r = await api.syncPreview(
+      projectId,
+      detail.task.task_id,
+      parsed.payload,
+    )
     setSyncBusy(false)
     if (!r.ok) {
       setRunError(errText(r))
@@ -1101,12 +1319,18 @@ export function TasksPanel({
   /** 凭预演凭据确认执行：重读源表，行数/水位一致才写目标库。 */
   const commitSync = async () => {
     if (!detail || !syncResult?.preview_id) return
+    const parsed = buildRunParams()
+    if (parsed.error) {
+      setRunError(parsed.error)
+      return
+    }
     setSyncCommitBusy(true)
     setRunError(null)
     const r = await api.syncCommit(
       projectId,
       detail.task.task_id,
       syncResult.preview_id,
+      parsed.payload,
     )
     setSyncCommitBusy(false)
     if (!r.ok) {
@@ -1116,11 +1340,14 @@ export function TasksPanel({
       return
     }
     if (r.data.status === 'committed') {
+      const dirtyRows = r.data.dirty_rows ?? 0
       setSaveMsg(
         `已同步 ${r.data.rows ?? 0} 行到 ${r.data.target_table ?? '目标表'}` +
-          (r.data.created_table ? '（自动建表）' : ''),
+          (r.data.created_table ? '（自动建表）' : '') +
+          (dirtyRows > 0 ? `，跳过脏数据 ${dirtyRows} 行` : ''),
       )
       setSyncResult(null)
+      setSyncCommitResult(r.data)
       await reloadDetail()
       await loadList()
     } else {
@@ -1130,6 +1357,41 @@ export function TasksPanel({
     void loadSyncInfo(detail.task.task_id)
   }
 
+  /** 补数：按业务日期区间逐日执行（每个业务日期自动注入 bizdate）。 */
+  const runBackfill = async () => {
+    if (!detail) return
+    if (sqlDirty) {
+      setBfError('改动还没保存，补数执行的是已保存的版本')
+      return
+    }
+    if (!bfStart || !bfEnd) {
+      setBfError('请填写起始与结束业务日期')
+      return
+    }
+    const parsed = buildRunParams()
+    if (parsed.error) {
+      setBfError(parsed.error)
+      return
+    }
+    setBfBusy(true)
+    setBfError(null)
+    setBfResult(null)
+    const r = await api.backfillTask(projectId, detail.task.task_id, {
+      start_date: bfStart,
+      end_date: bfEnd,
+      params: parsed.payload.params,
+    })
+    setBfBusy(false)
+    if (!r.ok) {
+      setBfError(errText(r))
+      return
+    }
+    setBfResult(r.data.backfill)
+    setBackfillHistory(null)
+    void loadBackfills(detail.task.task_id)
+    await loadList()
+  }
+
   /** 手动触发工作流（后台线程执行，前端轮询实例状态）。 */
   const triggerWf = async () => {
     if (!detail) return
@@ -1137,10 +1399,19 @@ export function TasksPanel({
       setRunError('工作流改动还没保存，运行的是已保存的版本')
       return
     }
+    const parsed = buildRunParams()
+    if (parsed.error) {
+      setRunError(parsed.error)
+      return
+    }
     setWfBusy(true)
     setWfError(null)
     setRunError(null)
-    const r = await api.runWorkflow(projectId, detail.task.task_id)
+    const r = await api.runWorkflow(
+      projectId,
+      detail.task.task_id,
+      parsed.payload,
+    )
     setWfBusy(false)
     if (!r.ok) {
       setWfError(errText(r))
@@ -1156,9 +1427,19 @@ export function TasksPanel({
   /** 重跑某次实例：用当前保存的工作流定义再跑一遍（trigger=rerun）。 */
   const rerunWf = async (runId: string) => {
     if (!detail) return
+    const parsed = buildRunParams()
+    if (parsed.error) {
+      setWfError(parsed.error)
+      return
+    }
     setWfBusy(true)
     setWfError(null)
-    const r = await api.rerunWorkflow(projectId, detail.task.task_id, runId)
+    const r = await api.rerunWorkflow(
+      projectId,
+      detail.task.task_id,
+      runId,
+      parsed.payload,
+    )
     setWfBusy(false)
     if (!r.ok) {
       setWfError(errText(r))
@@ -1214,6 +1495,35 @@ export function TasksPanel({
     )
   }
 
+  // 当前任务绑定的数据源 → 方言 / 表结构 / 格式化语言（source_id 空 = 默认源）
+  const editorSource =
+    (projectMeta?.sources ?? []).find(
+      (s) => s.source_id === (detail?.task.source_id || ''),
+    ) ?? (projectMeta?.sources ?? [])[0]
+  const editorAdapter = editorSource?.adapter || 'sqlite'
+  const editorDialect: 'sqlite' | 'mysql' | 'postgres' | 'standard' =
+    editorAdapter === 'mysql'
+      ? 'mysql'
+      : editorAdapter === 'postgres'
+        ? 'postgres'
+        : editorAdapter === 'sqlite'
+          ? 'sqlite'
+          : 'standard'
+  const editorTaskKind: 'sql' | 'write' | 'pyspark' =
+    detail?.task.kind === 'write'
+      ? 'write'
+      : detail?.task.kind === 'pyspark'
+        ? 'pyspark'
+        : 'sql'
+  const formatterLanguage =
+    editorDialect === 'mysql'
+      ? 'mysql'
+      : editorDialect === 'postgres'
+        ? 'postgresql'
+        : editorDialect === 'sqlite'
+          ? 'sqlite'
+          : 'sql'
+
   /** 二期：格式化 SQL（按需懒加载 sql-formatter，不拖慢首屏）。 */
   const formatSql = async () => {
     if (!detail || !sql.trim()) return
@@ -1232,7 +1542,7 @@ export function TasksPanel({
       setRunError(null)
       const { format } = await import('sql-formatter')
       const next = format(sql, {
-        language: 'sqlite',
+        language: formatterLanguage,
         keywordCase: 'upper',
         tabWidth: 2,
         useTabs: false,
@@ -1285,6 +1595,25 @@ export function TasksPanel({
       return
     }
     setSaveMsg(`已移动到「${folder || '根目录'}」`)
+    await reloadDetail()
+    await loadList()
+  }
+
+  /** 切换任务绑定的数据源（生成新版本并刷新编辑器表结构/方言）。 */
+  const updateTaskSource = async (sourceId: string) => {
+    if (!detail) return
+    setSaveBusy(true)
+    setSaveError(null)
+    setSaveMsg(null)
+    const r = await api.updateTask(projectId, detail.task.task_id, {
+      source_id: sourceId,
+      note: `数据源改为 ${sourceId || '默认数据源'}`,
+    })
+    setSaveBusy(false)
+    if (!r.ok) {
+      setSaveError(errText(r))
+      return
+    }
     await reloadDetail()
     await loadList()
   }
@@ -1777,6 +2106,26 @@ export function TasksPanel({
                     {runBusy ? '运行中…' : '运行'}
                   </button>
                 )}
+                {(detail.task.kind === 'sql' ||
+                  detail.task.kind === 'workflow') && (
+                  <button
+                    className="btn btn-tiny"
+                    disabled={bfBusy || sqlDirty}
+                    title={
+                      sqlDirty
+                        ? '先保存再补数'
+                        : '按业务日期区间逐日执行（每个业务日期自动注入 bizdate，最多 31 天）'
+                    }
+                    onClick={() => {
+                      setBfError(null)
+                      if (!bfStart) setBfStart(todayStr())
+                      if (!bfEnd) setBfEnd(todayStr())
+                      setBfOpen(true)
+                    }}
+                  >
+                    {bfBusy ? '补数中…' : '补数'}
+                  </button>
+                )}
                 <button
                   className="btn btn-primary btn-tiny"
                   disabled={saveBusy || !name.trim()}
@@ -1795,6 +2144,38 @@ export function TasksPanel({
                 </div>
               )}
 
+              {(detail.task.kind === 'sql' ||
+                detail.task.kind === 'workflow' ||
+                detail.task.kind === 'sync') && (
+                <div className="run-params">
+                  <label className="field">
+                    <span>业务日期 bizdate（可空 = 今天）</span>
+                    <input
+                      type="date"
+                      className="mono"
+                      value={runBizdate}
+                      disabled={saveBusy}
+                      onChange={(e) => setRunBizdate(e.target.value)}
+                    />
+                  </label>
+                  <label className="field">
+                    <span>自定义参数（JSON 对象，可空）</span>
+                    <input
+                      className="mono"
+                      value={runParams}
+                      placeholder='例如 {"city": "北京"}'
+                      disabled={saveBusy}
+                      onChange={(e) => setRunParams(e.target.value)}
+                    />
+                  </label>
+                  <span className="meta">
+                    正文里的 {'${bizdate}'} / {'${yyyyMMdd}'} 等内置变量与{' '}
+                    {'${name}'} 自定义占位符会在运行时替换；补数按天自动注入
+                    bizdate。
+                  </span>
+                </div>
+              )}
+
               <div
                 className={
                   detail.task.kind === 'workflow' ||
@@ -1809,7 +2190,7 @@ export function TasksPanel({
                   }
                 >
                   {detail.task.kind === 'workflow' ? (
-                    <WorkflowEditor
+                    <WorkflowCanvasEditor
                       value={sql}
                       onChange={(next) => {
                         setSql(next)
@@ -1817,6 +2198,7 @@ export function TasksPanel({
                       }}
                       candidates={tasks ?? []}
                       currentTaskId={detail.task.task_id}
+                      projectId={projectId}
                       disabled={saveBusy}
                     />
                   ) : detail.task.kind === 'sync' ? (
@@ -1838,12 +2220,19 @@ export function TasksPanel({
                         setSqlDirty(true)
                       }}
                       tables={detail.task.kind === 'pyspark' ? [] : editorTables}
+                      language={
+                        detail.task.kind === 'pyspark' ? 'python' : 'sql'
+                      }
+                      dialect={editorDialect}
+                      taskKind={editorTaskKind}
                       ariaLabel={
                         detail.task.kind === 'pyspark' ? 'PySpark 代码' : 'SQL 代码'
                       }
                       onSave={() => void saveTask()}
+                      serverIssue={saveIssue}
                       onFormat={
-                        detail.task.kind === 'sql'
+                        detail.task.kind === 'sql' ||
+                        detail.task.kind === 'write'
                           ? () => void formatSql()
                           : undefined
                       }
@@ -1875,7 +2264,9 @@ export function TasksPanel({
                     ? '保存后可在底部「运行实例 / 调度」里触发与排期'
                     : detail.task.kind === 'sync'
                       ? '保存后点「预演同步」看行数与样本，再在底部确认提交'
-                      : 'Ctrl+Enter 保存 · Tab 缩进 · Ctrl+Space 补全 · Ctrl+Shift+F 格式化'}
+                      : detail.task.kind === 'pyspark'
+                        ? 'Ctrl+Enter 保存 · Tab 缩进 · 仅保存与版本管理（执行器未接入）'
+                        : `Ctrl+Enter 保存 · Tab 缩进 · Ctrl+Space 补全 · Ctrl+Shift+F 格式化（${editorAdapter} 方言）`}
                 </span>
               </div>
 
@@ -1896,10 +2287,36 @@ export function TasksPanel({
                     {(runResult ||
                       writeResult ||
                       syncResult ||
+                      syncCommitResult ||
                       (detail.task.kind === 'workflow' && (wfRuns?.length ?? 0) > 0)) && (
                       <span className="bottom-dot" aria-hidden="true" />
                     )}
                   </button>
+                  {(detail.task.kind === 'sql' ||
+                    detail.task.kind === 'workflow') && (
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={bottom === 'backfill'}
+                      className={
+                        bottom === 'backfill' ? 'bottom-tab active' : 'bottom-tab'
+                      }
+                      onClick={() => {
+                        const next = bottom === 'backfill' ? null : 'backfill'
+                        setBottom(next)
+                        if (next === 'backfill' && detail) {
+                          void loadBackfills(detail.task.task_id)
+                        }
+                      }}
+                    >
+                      补数
+                      {backfillHistory && backfillHistory.length > 0 && (
+                        <span className="bottom-count mono">
+                          {backfillHistory.length}
+                        </span>
+                      )}
+                    </button>
+                  )}
                   {detail.task.kind === 'workflow' && (
                     <button
                       type="button"
@@ -1998,6 +2415,19 @@ export function TasksPanel({
                                       <span className="wf-run-trigger mono">
                                         {triggerLabel(run.trigger)}
                                       </span>
+                                      {run.params &&
+                                        Object.keys(run.params).length > 0 && (
+                                          <span
+                                            className="meta mono"
+                                            title={JSON.stringify(run.params)}
+                                          >
+                                            参数{' '}
+                                            {JSON.stringify(run.params).slice(
+                                              0,
+                                              60,
+                                            )}
+                                          </span>
+                                        )}
                                       <span className="mono">
                                         {fmtWhen(run.started_at)}
                                       </span>
@@ -2122,28 +2552,93 @@ export function TasksPanel({
                           </>
                         ) : detail.task.kind === 'sync' ? (
                           <>
-                            {!syncResult && !syncBusy && (
-                              <p className="meta bottom-empty">
-                                还没有预演记录。保存后点「预演同步」：服务端只读源表、
-                                统计行数与样本，不写目标库；确认后才执行搬运。
-                              </p>
-                            )}
+                            {!syncResult &&
+                              !syncBusy &&
+                              !syncCommitResult && (
+                                <p className="meta bottom-empty">
+                                  还没有预演记录。保存后点「预演同步」：服务端只读源表、
+                                  统计行数与样本，不写目标库；确认后才执行搬运。
+                                </p>
+                              )}
                             {syncBusy && (
                               <p className="meta">正在预演（只读源表，不写目标库）…</p>
                             )}
+                            {syncCommitResult &&
+                              syncCommitResult.status === 'committed' && (
+                                <div className="alert alert-info">
+                                  <div className="bottom-run-head">
+                                    <span className="badge badge-ok">提交成功</span>
+                                    <span className="meta mono">
+                                      写入 {syncCommitResult.rows ?? 0} 行 · 读取{' '}
+                                      {syncCommitResult.read_rows ??
+                                        syncCommitResult.rows ??
+                                        0}{' '}
+                                      行 · 跳过脏数据{' '}
+                                      {syncCommitResult.dirty_rows ?? 0} 行 · 目标表{' '}
+                                      {syncCommitResult.target_rows ?? 0} 行 ·{' '}
+                                      {syncCommitResult.elapsed_ms ?? 0} ms
+                                      {syncCommitResult.created_table
+                                        ? ' · 自动建表'
+                                        : ''}
+                                    </span>
+                                  </div>
+                                  {syncCommitResult.dirty &&
+                                  syncCommitResult.dirty.length > 0 ? (
+                                    <div className="write-diff-scroll">
+                                      <table className="write-audit-table">
+                                        <thead>
+                                          <tr>
+                                            <th>脏数据行</th>
+                                            <th>失败原因</th>
+                                          </tr>
+                                        </thead>
+                                        <tbody>
+                                          {syncCommitResult.dirty.map(
+                                            (item, idx) => (
+                                              <tr key={idx}>
+                                                <td
+                                                  className="mono"
+                                                  title={JSON.stringify(item.row)}
+                                                >
+                                                  {JSON.stringify(item.row).slice(
+                                                    0,
+                                                    160,
+                                                  )}
+                                                </td>
+                                                <td className="mono">{item.error}</td>
+                                              </tr>
+                                            ),
+                                          )}
+                                        </tbody>
+                                      </table>
+                                    </div>
+                                  ) : (
+                                    <p className="meta">
+                                      本次没有跳过任何脏数据行。
+                                    </p>
+                                  )}
+                                </div>
+                              )}
                             {syncResult && syncResult.status === 'preview' && (
                               <>
                                 <div className="bottom-run-head">
                                   <span className="badge badge-write">预演通过</span>
                                   <span className="meta mono">
                                     {syncResult.source_table} → {syncResult.target_table}{' '}
-                                    · 将同步 {syncResult.rows ?? 0} 行 ·{' '}
+                                    · 将同步 {syncResult.rows ?? 0} 行
+                                    {syncResult.read_rows !== undefined
+                                      ? `（读取 ${syncResult.read_rows} 行）`
+                                      : ''}{' '}
+                                    ·{' '}
                                     {syncResult.mode === 'incremental'
                                       ? '增量'
                                       : '全量'}
                                     {syncResult.mode === 'incremental' &&
                                     syncResult.watermark_after
                                       ? `（水位 ${syncResult.watermark_before || '空'} → ${syncResult.watermark_after}）`
+                                      : ''}
+                                    {syncResult.elapsed_ms !== undefined
+                                      ? ` · ${syncResult.elapsed_ms} ms`
                                       : ''}
                                   </span>
                                   <span className="spacer" />
@@ -2159,8 +2654,26 @@ export function TasksPanel({
                                   {syncResult.target_exists
                                     ? `目标表已有 ${syncResult.target_rows ?? 0} 行；全量模式会先清空再写入。`
                                     : '目标表尚不存在，提交时按源表列自动建表。'}{' '}
+                                  {(syncResult.dirty_limit ?? 0) > 0
+                                    ? `已配置脏数据容错：最多跳过 ${syncResult.dirty_limit} 行，超出上限整体回滚。`
+                                    : '脏数据上限为 0：任一行写入失败都会整体回滚。'}{' '}
                                   凭据 5 分钟内有效，期间任务被修改并保存后需重新预演。
                                 </p>
+                                {syncResult.mapping &&
+                                  syncResult.mapping.length > 0 && (
+                                    <p className="meta mono bottom-history-hint">
+                                      字段映射：
+                                      {syncResult.mapping
+                                        .map((m) =>
+                                          m.const !== undefined
+                                            ? `${m.target}=常量(${String(m.const)})`
+                                            : m.source && m.source !== m.target
+                                              ? `${m.source}→${m.target}`
+                                              : m.target,
+                                        )
+                                        .join(' · ')}
+                                    </p>
+                                  )}
                                 <div className="write-diff">
                                   <div className="write-diff-col">
                                     <div className="write-diff-title mono">
@@ -2350,6 +2863,26 @@ export function TasksPanel({
                             <option value="sync">数据同步（表级全量/增量）</option>
                           </select>
                         </label>
+                        <label className="field">
+                          <span>查询数据源（补全 / lint / 运行使用）</span>
+                          <select
+                            value={detail.task.source_id || ''}
+                            disabled={saveBusy || isDefaultProject}
+                            title={
+                              isDefaultProject
+                                ? '默认项目的数据源由环境变量定义'
+                                : 'SQL / 写入任务运行与编辑器补全使用的数据源'
+                            }
+                            onChange={(e) => void updateTaskSource(e.target.value)}
+                          >
+                            <option value="">默认数据源</option>
+                            {(projectMeta?.sources ?? []).map((s) => (
+                              <option key={s.source_id} value={s.source_id}>
+                                {s.label || s.source_id} · {s.adapter}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
                         <label className="field span2">
                           <span>说明</span>
                           <input
@@ -2465,6 +2998,9 @@ export function TasksPanel({
                                   <th>源表</th>
                                   <th>目标表</th>
                                   <th>行数</th>
+                                  <th>读取</th>
+                                  <th>脏数据</th>
+                                  <th>耗时</th>
                                   <th>水位</th>
                                   <th>任务 / 原因</th>
                                 </tr>
@@ -2485,6 +3021,17 @@ export function TasksPanel({
                                     <td className="mono">{entry.target_table}</td>
                                     <td className="mono">{entry.rows}</td>
                                     <td className="mono">
+                                      {entry.read_rows ?? '—'}
+                                    </td>
+                                    <td className="mono">
+                                      {entry.dirty_rows ?? 0}
+                                    </td>
+                                    <td className="mono">
+                                      {entry.elapsed_ms
+                                        ? `${entry.elapsed_ms} ms`
+                                        : '—'}
+                                    </td>
+                                    <td className="mono">
                                       {entry.watermark_before || '—'} →{' '}
                                       {entry.watermark_after || '—'}
                                     </td>
@@ -2501,6 +3048,76 @@ export function TasksPanel({
                             </table>
                           </div>
                         )}
+                        {syncDirty.length > 0 && (
+                          <>
+                            <div className="meta bottom-history-hint">
+                              脏数据记录（提交时被跳过、未写入目标表的行）：
+                            </div>
+                            <div className="write-diff-scroll">
+                              <table className="write-audit-table">
+                                <thead>
+                                  <tr>
+                                    <th>时间</th>
+                                    <th>目标表</th>
+                                    <th>行数据</th>
+                                    <th>失败原因</th>
+                                  </tr>
+                                </thead>
+                                <tbody>
+                                  {syncDirty.map((entry) => (
+                                    <tr key={entry.dirty_id}>
+                                      <td className="mono">{entry.created_at}</td>
+                                      <td className="mono">{entry.target_table}</td>
+                                      <td
+                                        className="mono write-audit-sql"
+                                        title={entry.row_json}
+                                      >
+                                        {entry.row_json.slice(0, 160)}
+                                      </td>
+                                      <td className="mono">{entry.error}</td>
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            </div>
+                          </>
+                        )}
+                      </div>
+                    )}
+
+                    {bottom === 'backfill' && (
+                      <div className="bottom-audit">
+                        <div className="meta bottom-history-hint">
+                          补数 = 按业务日期区间逐日执行（最多 31 天），每个业务日期自动注入
+                          bizdate；逐日记录结果，单日失败不影响其他日期。
+                          <button
+                            className="linkbtn"
+                            disabled={backfillHistBusy}
+                            onClick={() =>
+                              detail && void loadBackfills(detail.task.task_id)
+                            }
+                          >
+                            {backfillHistBusy ? '刷新中…' : '刷新'}
+                          </button>
+                        </div>
+                        {backfillHistError && (
+                          <div className="alert alert-bad">{backfillHistError}</div>
+                        )}
+                        {backfillHistBusy && backfillHistory === null && (
+                          <p className="meta">正在载入补数记录…</p>
+                        )}
+                        {backfillHistory && backfillHistory.length === 0 && (
+                          <p className="meta bottom-empty">
+                            还没有补数记录。点上方「补数」选择日期区间开始。
+                          </p>
+                        )}
+                        {backfillHistory &&
+                          backfillHistory.map((record) => (
+                            <BackfillRecordView
+                              key={record.backfill_id}
+                              record={record}
+                            />
+                          ))}
                       </div>
                     )}
 
@@ -2564,6 +3181,58 @@ export function TasksPanel({
           items={menuItems}
           onClose={() => setMenu(null)}
         />
+      )}
+
+      {/* -------------------------------------------------- 补数（按日期区间逐日执行） */}
+      {bfOpen && detail && (
+        <Dialog
+          title={`${projectName ? projectName + ' · ' : ''}补数：${detail.task.name}`}
+          onClose={() => setBfOpen(false)}
+        >
+          <div className="backfill-body">
+            <div className="meta">
+              按业务日期区间逐日执行（最多 31 天），每个业务日期自动注入 bizdate 与
+              yyyyMMdd 等派生变量；自定义参数取上方「自定义参数」输入框。
+            </div>
+            <div className="backfill-form">
+              <label className="field">
+                <span>起始业务日期</span>
+                <input
+                  type="date"
+                  className="mono"
+                  value={bfStart}
+                  disabled={bfBusy}
+                  onChange={(e) => setBfStart(e.target.value)}
+                />
+              </label>
+              <label className="field">
+                <span>结束业务日期（含）</span>
+                <input
+                  type="date"
+                  className="mono"
+                  value={bfEnd}
+                  disabled={bfBusy}
+                  onChange={(e) => setBfEnd(e.target.value)}
+                />
+              </label>
+              <button
+                type="button"
+                className="btn btn-primary btn-tiny"
+                disabled={bfBusy}
+                onClick={() => void runBackfill()}
+              >
+                {bfBusy ? '补数执行中…' : '开始补数'}
+              </button>
+            </div>
+            {bfError && <div className="alert alert-bad">{bfError}</div>}
+            {bfBusy && (
+              <p className="meta">
+                正在逐日执行（每个业务日期一条记录，请稍候）…
+              </p>
+            )}
+            {bfResult && <BackfillRecordView record={bfResult} />}
+          </div>
+        </Dialog>
       )}
 
       {/* -------------------------------------------------- 新建任务 */}

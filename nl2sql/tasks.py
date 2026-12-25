@@ -38,6 +38,7 @@ from typing import Any, Callable, Iterator
 from .dialect.tokens import is_read_only, split_statements
 from .errors import TaskError
 from .guard.write import WriteCheck, WriteGuard
+from .sqlcheck import check_sql
 
 __all__ = [
     "AI_COMMENT_PREFIX",
@@ -92,6 +93,11 @@ MAX_WORKFLOW_STEP_KEY = 40
 TASK_SYNC_MODES = ("full", "incremental")
 MAX_SYNC_ROWS = 1000
 _SYNC_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$")
+# 同步二期（ChunJun 启发）：列映射 / 行过滤 / 脏数据容错上限
+SYNC_FILTER_OPS = ("eq", "ne", "gt", "gte", "lt", "lte", "in", "like")
+MAX_SYNC_COLUMNS = 100
+MAX_SYNC_FILTERS = 20
+MAX_DIRTY_LIMIT = 1000
 
 # 项目首次打开任务库时自动建的四层数仓目录（ODS → DWD → DWM → ADS）。
 DEFAULT_TASK_FOLDERS = ("ods", "dwd", "dwm", "ads")
@@ -108,7 +114,7 @@ _AUTHOR_AI = "ai"
 # 与 storage 的 app.db 版本（storage/migrations.py）相互独立：任务库是
 # 另一个文件、另一条演进线。以后加列/加表都走 _migrate_vN，不再"打开时
 # 顺手 PRAGMA table_info 补一遍"——补列逻辑只属于 v1。
-TASKS_SCHEMA_VERSION = 1
+TASKS_SCHEMA_VERSION = 2
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS task (
@@ -213,7 +219,8 @@ CREATE TABLE IF NOT EXISTS workflow_run (
     status       TEXT NOT NULL DEFAULT 'running',
     started_at   TEXT NOT NULL,
     finished_at  TEXT NOT NULL DEFAULT '',
-    error        TEXT NOT NULL DEFAULT ''
+    error        TEXT NOT NULL DEFAULT '',
+    params_json  TEXT NOT NULL DEFAULT ''
 );
 
 -- 实例里的步骤：按 step_key 与工作流定义对齐；状态 pending/running/success/
@@ -277,6 +284,9 @@ CREATE TABLE IF NOT EXISTS sync_event (
     target_table     TEXT NOT NULL DEFAULT '',
     status           TEXT NOT NULL DEFAULT '',
     rows             INTEGER NOT NULL DEFAULT 0,
+    read_rows        INTEGER NOT NULL DEFAULT 0,
+    dirty_rows       INTEGER NOT NULL DEFAULT 0,
+    elapsed_ms       INTEGER NOT NULL DEFAULT 0,
     error            TEXT NOT NULL DEFAULT '',
     watermark_before TEXT NOT NULL DEFAULT '',
     watermark_after  TEXT NOT NULL DEFAULT '',
@@ -284,14 +294,70 @@ CREATE TABLE IF NOT EXISTS sync_event (
 );
 
 CREATE INDEX IF NOT EXISTS idx_sync_event ON sync_event(created_at);
+
+-- 同步脏数据（ChunJun 启发）：dirty_limit > 0 时，写入失败的行不整体回滚，
+-- 而是落在这里留痕，供人工修复后重跑；行数据只保留出问题的那一行。
+CREATE TABLE IF NOT EXISTS sync_dirty (
+    dirty_id     INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id   TEXT NOT NULL DEFAULT '',
+    task_id      TEXT NOT NULL DEFAULT '',
+    task_name    TEXT NOT NULL DEFAULT '',
+    target_table TEXT NOT NULL DEFAULT '',
+    audit_id     INTEGER NOT NULL DEFAULT 0,
+    row_json     TEXT NOT NULL DEFAULT '{}',
+    error        TEXT NOT NULL DEFAULT '',
+    created_at   TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_sync_dirty ON sync_dirty(task_id, created_at);
+
+-- 补数（Taier FillData 启发）：按业务日期区间逐日执行，一次补数一条主记录，
+-- 每个业务日期一条明细；SQL 任务与工作流任务都支持。
+CREATE TABLE IF NOT EXISTS task_backfill (
+    backfill_id  TEXT PRIMARY KEY,
+    project_id   TEXT NOT NULL DEFAULT '',
+    task_id      TEXT NOT NULL DEFAULT '',
+    task_name    TEXT NOT NULL DEFAULT '',
+    kind         TEXT NOT NULL DEFAULT 'sql',
+    start_date   TEXT NOT NULL DEFAULT '',
+    end_date     TEXT NOT NULL DEFAULT '',
+    status       TEXT NOT NULL DEFAULT '',
+    total        INTEGER NOT NULL DEFAULT 0,
+    succeeded    INTEGER NOT NULL DEFAULT 0,
+    failed       INTEGER NOT NULL DEFAULT 0,
+    created_at   TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS task_backfill_item (
+    backfill_id  TEXT NOT NULL,
+    bizdate      TEXT NOT NULL,
+    status       TEXT NOT NULL DEFAULT '',
+    rows         INTEGER NOT NULL DEFAULT 0,
+    error        TEXT NOT NULL DEFAULT '',
+    elapsed_ms   INTEGER NOT NULL DEFAULT 0,
+    run_id       TEXT NOT NULL DEFAULT '',
+    created_at   TEXT NOT NULL,
+    PRIMARY KEY (backfill_id, bizdate)
+);
+
+CREATE INDEX IF NOT EXISTS idx_task_backfill
+    ON task_backfill(task_id, created_at);
 """
 
 
 # ===================================================================== 校验
-def validate_task_sql(sql: str) -> str:
+def validate_task_sql(sql: str, *, dialect: str | None = None,
+                      schema: Any = None,
+                      schema_refresh: Callable[[], Any] | None = None) -> str:
     """校验并返回任务 SQL 原文（去首尾空白）。
 
-    规则刻意从紧：**单条 + 只读 + 长度上限**。
+    规则刻意从紧：**单条 + 只读 + 长度上限 + 语法可解析 + 表列可绑定**。
+    前三条是词法规则（`nl2sql.dialect.tokens`）；L1 语法与 L2 绑定由
+    `nl2sql.sqlcheck.check_sql` 完成：
+    - `dialect`：任务绑定数据源的适配器方言（sqlite / mysql / postgres…）；
+    - `schema`：该数据源的表结构（`{表: [列...]}`）；None 时只做 L1；
+    - `schema_refresh`：schema 缺表时按需刷新一次的回调；刷新失败/仍无结构
+      则缺表错误降级为警告放行（失败开放，不因基础设施挡保存）。
     任务不是"随手记的 SQL 草稿"，它会被反复执行，所以宁可在保存时拒绝。
     """
     text = (sql or "").strip()
@@ -314,16 +380,23 @@ def validate_task_sql(sql: str) -> str:
             "任务只允许只读查询（SELECT / WITH / EXPLAIN）；"
             "不能包含 INSERT / UPDATE / DELETE / DDL 等写操作"
         )
+    result = check_sql(text, dialect=dialect, schema=schema,
+                       refresh_schema=schema_refresh)
+    if not result.ok:
+        raise TaskError(result.describe())
     return text
 
 
-def validate_task_write(sql: str) -> str:
+def validate_task_write(sql: str, *, dialect: str | None = None,
+                        schema: Any = None,
+                        schema_refresh: Callable[[], Any] | None = None) -> str:
     """校验并返回「写入任务」的 SQL 原文。
 
     写入任务的规则比只读任务更细（见 `nl2sql.guard.write`）：
     单条、单表、INSERT/UPDATE/DELETE、UPDATE/DELETE 必须带非恒真 WHERE。
     这里只做保存时能判定的语句形状校验；影响行数上限要等执行层真的
     在事务里跑一遍才能知道，所以不在保存时判断。
+    写语句同样做 L1 语法与 L2 表存在性校验（列校验对写语句暂跳过并给出警告）。
     """
     text = (sql or "").strip()
     if not text:
@@ -335,6 +408,10 @@ def validate_task_write(sql: str) -> str:
     result = WriteGuard().check(text)
     if not result.allowed:
         raise TaskError(f"写入任务不合法：{result.reason}")
+    checked = check_sql(text, dialect=dialect, schema=schema,
+                        refresh_schema=schema_refresh)
+    if not checked.ok:
+        raise TaskError(checked.describe())
     return text
 
 
@@ -445,6 +522,111 @@ def validate_task_workflow(content: str) -> str:
     return (content or "").strip()
 
 
+def _sync_column_specs(raw: Any) -> list[dict[str, Any]]:
+    """规范化 columns：支持字符串列名、重命名对象、常量列。"""
+    if raw in (None, ""):
+        return []
+    if not isinstance(raw, list):
+        raise TaskError(
+            "columns 必须是数组，例如 [\"id\", {\"source\": \"name\", "
+            "\"target\": \"item_name\"}, {\"const\": \"tag\", \"target\": \"src\"}]"
+        )
+    if len(raw) > MAX_SYNC_COLUMNS:
+        raise TaskError(f"columns 最多 {MAX_SYNC_COLUMNS} 列")
+    specs: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for index, item in enumerate(raw):
+        label = f"columns[{index}]"
+        is_const = False
+        const_value: Any = None
+        if isinstance(item, str):
+            source = item.strip()
+            target = source
+        elif isinstance(item, dict):
+            if "const" in item:
+                is_const = True
+                const_value = item.get("const")
+                source = ""
+                target = str(item.get("target") or "").strip()
+                if const_value is None or isinstance(const_value, (dict, list)):
+                    raise TaskError(
+                        f"{label} 的 const 只能是字符串/数字/布尔值")
+                if not target:
+                    raise TaskError(f"{label} 是常量列，必须提供 target")
+            else:
+                source = str(item.get("source") or "").strip()
+                target = str(item.get("target") or source).strip()
+        else:
+            raise TaskError(f"{label} 必须是列名字符串或对象")
+        if not is_const and not source:
+            raise TaskError(f"{label} 缺少 source")
+        for field_name, value in (("source", source), ("target", target)):
+            if value and not _SYNC_IDENT_RE.fullmatch(value):
+                raise TaskError(
+                    f"{label} 的 {field_name}「{value}」不合法：只支持字母/数字/"
+                    "下划线，以字母或下划线开头，最长 63 字符"
+                )
+        if target in seen:
+            raise TaskError(f"目标列「{target}」重复映射")
+        seen.add(target)
+        if is_const:
+            specs.append({"const": const_value, "target": target})
+        else:
+            specs.append({"source": source, "target": target})
+    return specs
+
+
+def _validate_filter_scalar(value: Any, label: str) -> None:
+    if value is None or isinstance(value, (bool, int, float)):
+        return
+    if isinstance(value, str):
+        if len(value) > 200:
+            raise TaskError(f"{label} 的值太长（上限 200 字符）")
+        return
+    raise TaskError(f"{label} 的值只能是字符串/数字/布尔值")
+
+
+def _sync_filter_specs(raw: Any) -> list[dict[str, Any]]:
+    """规范化 filters：结构化条件（列/操作符/值），不接受裸 SQL 片段。"""
+    if raw in (None, ""):
+        return []
+    if not isinstance(raw, list):
+        raise TaskError(
+            "filters 必须是数组，例如 [{\"column\": \"status\", "
+            "\"op\": \"eq\", \"value\": \"已支付\"}]"
+        )
+    if len(raw) > MAX_SYNC_FILTERS:
+        raise TaskError(f"filters 最多 {MAX_SYNC_FILTERS} 个条件")
+    specs: list[dict[str, Any]] = []
+    for index, item in enumerate(raw):
+        label = f"filters[{index}]"
+        if not isinstance(item, dict):
+            raise TaskError(f"{label} 必须是对象（column/op/value）")
+        column = str(item.get("column") or "").strip()
+        if not column or not _SYNC_IDENT_RE.fullmatch(column):
+            raise TaskError(f"{label} 的 column 不合法")
+        op = str(item.get("op") or "eq").strip().lower()
+        if op not in SYNC_FILTER_OPS:
+            raise TaskError(
+                f"{label} 的 op 不支持：{op!r}"
+                f"（支持 {' / '.join(SYNC_FILTER_OPS)}）"
+            )
+        if "value" not in item:
+            raise TaskError(f"{label} 缺少 value")
+        value = item.get("value")
+        if op == "in":
+            if not isinstance(value, list) or not value:
+                raise TaskError(f"{label} 的 in 条件需要非空数组 value")
+            if len(value) > 100:
+                raise TaskError(f"{label} 的 in 列表最多 100 个值")
+            for scalar in value:
+                _validate_filter_scalar(scalar, label)
+        else:
+            _validate_filter_scalar(value, label)
+        specs.append({"column": column, "op": op, "value": value})
+    return specs
+
+
 def parse_sync_config(content: str, *, draft: bool = True) -> dict[str, Any]:
     """解析同步任务正文，返回规范化配置。
 
@@ -455,7 +637,16 @@ def parse_sync_config(content: str, *, draft: bool = True) -> dict[str, Any]:
           "table": "orders",           # 源表
           "target_table": "orders",    # 目标表（缺省同名）
           "mode": "full",              # full | incremental
-          "watermark": "id"            # incremental 必填：单调递增列
+          "watermark": "id",           # incremental 必填：单调递增列
+          "columns": [                 # 可选：列映射 / 裁剪 / 常量列
+            "order_id",
+            {"source": "order_date", "target": "dt"},
+            {"const": "shop", "target": "source_tag"}
+          ],
+          "filters": [                 # 可选：结构化行过滤（可含 ${参数}）
+            {"column": "order_status", "op": "eq", "value": "已支付"}
+          ],
+          "dirty_limit": 0             # 可选：允许的脏数据行数（0=严格失败）
         }
 
     `draft=True` 允许字段留空（新建任务时的占位正文）；
@@ -480,6 +671,20 @@ def parse_sync_config(content: str, *, draft: bool = True) -> dict[str, Any]:
     target_table = str(data.get("target_table") or "").strip()
     mode = str(data.get("mode") or "full").strip().lower()
     watermark = str(data.get("watermark") or "").strip()
+    columns = _sync_column_specs(data.get("columns"))
+    filters = _sync_filter_specs(data.get("filters"))
+    raw_dirty = data.get("dirty_limit", 0)
+    if raw_dirty in (None, ""):
+        dirty_limit = 0
+    elif isinstance(raw_dirty, bool):
+        raise TaskError("dirty_limit 必须是非负整数")
+    else:
+        try:
+            dirty_limit = int(raw_dirty)
+        except (TypeError, ValueError) as exc:
+            raise TaskError("dirty_limit 必须是非负整数") from exc
+        if dirty_limit < 0 or dirty_limit > MAX_DIRTY_LIMIT:
+            raise TaskError(f"dirty_limit 需在 0~{MAX_DIRTY_LIMIT} 之间")
 
     if mode not in TASK_SYNC_MODES:
         raise TaskError(
@@ -507,6 +712,9 @@ def parse_sync_config(content: str, *, draft: bool = True) -> dict[str, Any]:
         "target_table": target_table or table,
         "mode": mode,
         "watermark": watermark,
+        "columns": columns,
+        "filters": filters,
+        "dirty_limit": dirty_limit,
     }
 
 
@@ -526,14 +734,19 @@ def validate_task_kind(kind: str | None) -> str:
     return text
 
 
-def validate_task_content(kind: str, content: str) -> str:
+def validate_task_content(kind: str, content: str, *,
+                          dialect: str | None = None,
+                          schema: Any = None,
+                          schema_refresh: Callable[[], Any] | None = None) -> str:
     """按任务类型校验代码正文。
 
-    SQL 任务必须单条只读查询（会被真正执行）；
+    SQL 任务必须单条只读查询 **且语法可解析、表列可绑定**（会被真正执行；
+    `dialect` 是任务绑定数据源的适配器方言，`schema` 是该源的表结构，
+    `schema_refresh` 是缺表时按需刷新一次的回调，失败开放）；
     PySpark 任务只是保存代码与版本，执行器未接入，因此不做只读语法限制；
-    写入任务走受控写守门（单表 + 带条件），执行时还要再过影响行数上限；
-    工作流任务正文是步骤 DAG 的 JSON，步骤本身在触发时再校验；
-    同步任务正文是 JSON 配置，保存时允许草稿，预演/执行时严格校验。
+    写入任务走受控写守门（单表 + 带条件），同样做语法与表存在性校验，执行时
+    还要再过影响行数上限；工作流任务正文是步骤 DAG 的 JSON，步骤本身在触发时
+    再校验；同步任务正文是 JSON 配置，保存时允许草稿，预演/执行时严格校验。
     """
     if kind == TASK_KIND_PYSPARK:
         text = (content or "").strip()
@@ -545,12 +758,14 @@ def validate_task_content(kind: str, content: str) -> str:
             )
         return text
     if kind == TASK_KIND_WRITE:
-        return validate_task_write(content)
+        return validate_task_write(content, dialect=dialect, schema=schema,
+                                   schema_refresh=schema_refresh)
     if kind == TASK_KIND_WORKFLOW:
         return validate_task_workflow(content)
     if kind == TASK_KIND_SYNC:
         return validate_task_sync(content)
-    return validate_task_sql(content)
+    return validate_task_sql(content, dialect=dialect, schema=schema,
+                             schema_refresh=schema_refresh)
 
 
 MAX_FOLDER_DEPTH = 4
@@ -808,6 +1023,29 @@ class TaskStore:
                 (path, now),
             )
 
+    def _migrate_v2(self, conn: sqlite3.Connection) -> None:
+        """v2：同步二期（列映射/脏数据/指标）与工作流参数留痕。
+
+        新表由 `_SCHEMA` 的 CREATE TABLE IF NOT EXISTS 建好；这里只补旧表
+        缺的列（ALTER TABLE ADD COLUMN 幂等判断，可重复执行）。
+        """
+        def add_column(table: str, column: str, ddl: str) -> None:
+            existing = {
+                row["name"]
+                for row in conn.execute(f"PRAGMA table_info({table})")
+            }
+            if column not in existing:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {ddl}")
+
+        add_column("sync_event", "read_rows",
+                   "read_rows INTEGER NOT NULL DEFAULT 0")
+        add_column("sync_event", "dirty_rows",
+                   "dirty_rows INTEGER NOT NULL DEFAULT 0")
+        add_column("sync_event", "elapsed_ms",
+                   "elapsed_ms INTEGER NOT NULL DEFAULT 0")
+        add_column("workflow_run", "params_json",
+                   "params_json TEXT NOT NULL DEFAULT ''")
+
     # ------------------------------------------------------------ 查询
     def list(self, *, limit: int | None = None) -> list[Task]:
         sql = "SELECT * FROM task ORDER BY updated_at DESC, task_id DESC"
@@ -989,10 +1227,16 @@ class TaskStore:
         kind: str = TASK_KIND_SQL,
         author: str = _AUTHOR_USER,
         note: str = "",
+        dialect: str | None = None,
+        schema: Any = None,
+        schema_refresh: Callable[[], Any] | None = None,
     ) -> Task:
         clean_name = _validate_name(name)
         clean_kind = validate_task_kind(kind)
-        clean_sql = validate_task_content(clean_kind, sql)
+        clean_sql = validate_task_content(
+            clean_kind, sql, dialect=dialect, schema=schema,
+            schema_refresh=schema_refresh,
+        )
         clean_folder = validate_folder_path(folder)
         if clean_folder and not self._folder_exists(clean_folder):
             raise TaskError(f"文件夹不存在：{clean_folder}（刷新后再试）")
@@ -1037,22 +1281,42 @@ class TaskStore:
         kind: str | None = None,
         author: str = _AUTHOR_USER,
         note: str = "",
+        dialect: str | None = None,
+        schema: Any = None,
+        schema_refresh: Callable[[], Any] | None = None,
     ) -> Task:
         """更新任务并生成新版本。
 
         任意一次修改（哪怕只改描述）都会生成一个版本——
         「版本历史完整」比「版本少」重要，任务本来就是低频编辑的资产。
+        `dialect` / `schema` / `schema_refresh`：任务绑定数据源的方言、表结构
+        与缺表时按需刷新一次的回调，供 SQL 语法与绑定校验使用
+        （不传 schema 则只做 L1 语法解析）。
         """
         current = self.get(task_id)
         if current is None:
             raise TaskError(f"任务不存在: {task_id}")
         clean_name = _validate_name(name) if name is not None else current.name
         clean_kind = validate_task_kind(kind) if kind is not None else current.kind
-        if sql is not None:
-            clean_sql = validate_task_content(clean_kind, sql)
-        elif kind is not None:
-            # 只改类型也要保证当前正文对目标类型合法，不允许留下“跑不了”的任务。
-            clean_sql = validate_task_content(clean_kind, current.sql)
+        clean_source = (
+            (source_id or "").strip()[:64]
+            if source_id is not None else current.source_id
+        )
+        if sql is not None or kind is not None:
+            # 改正文或改类型都要保证当前正文对目标类型/方言合法，
+            # 不允许留下“跑不了”的任务。
+            clean_sql = validate_task_content(
+                clean_kind,
+                sql if sql is not None else current.sql,
+                dialect=dialect, schema=schema,
+                schema_refresh=schema_refresh,
+            )
+        elif clean_source != current.source_id:
+            # 改绑数据源：当前正文按新源的方言与表结构重新过校验
+            clean_sql = validate_task_content(
+                clean_kind, current.sql, dialect=dialect, schema=schema,
+                schema_refresh=schema_refresh,
+            )
         else:
             clean_sql = current.sql
         clean_desc = (
@@ -1063,10 +1327,6 @@ class TaskStore:
             _clean_tags(tags) if tags is not None else list(current.tags)
         )
         clean_enabled = current.enabled if enabled is None else bool(enabled)
-        clean_source = (
-            (source_id or "").strip()[:64]
-            if source_id is not None else current.source_id
-        )
         clean_folder = (
             validate_folder_path(folder) if folder is not None else current.folder
         )
@@ -1115,6 +1375,14 @@ class TaskStore:
             conn.execute("DELETE FROM sync_state WHERE task_id = ?", (task_id,))
             conn.execute("DELETE FROM sync_preview WHERE task_id = ?", (task_id,))
             conn.execute("DELETE FROM sync_event WHERE task_id = ?", (task_id,))
+            conn.execute("DELETE FROM sync_dirty WHERE task_id = ?", (task_id,))
+            conn.execute(
+                "DELETE FROM task_backfill_item WHERE backfill_id IN "
+                "(SELECT backfill_id FROM task_backfill WHERE task_id = ?)",
+                (task_id,),
+            )
+            conn.execute(
+                "DELETE FROM task_backfill WHERE task_id = ?", (task_id,))
             conn.execute("DELETE FROM task_revision WHERE task_id = ?", (task_id,))
             conn.execute("DELETE FROM task WHERE task_id = ?", (task_id,))
         return True
@@ -1306,16 +1574,18 @@ class TaskStore:
         return [dict(row) for row in rows]
 
     def create_workflow_run(self, task: Task, *, trigger: str,
-                            steps: list[dict[str, Any]]) -> dict[str, Any]:
+                            steps: list[dict[str, Any]],
+                            params_json: str = "") -> dict[str, Any]:
         """创建运行实例（状态 running，步骤初始 pending）。"""
         run_id = f"wf-{uuid.uuid4().hex[:12]}"
         started_at = self._now()
         with self._connect() as conn:
             conn.execute(
                 "INSERT INTO workflow_run (run_id, task_id, project_id, "
-                "trigger, status, started_at) VALUES (?, ?, ?, ?, ?, ?)",
+                "trigger, status, started_at, params_json) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (run_id, task.task_id, task.project_id, trigger,
-                 "running", started_at),
+                 "running", started_at, (params_json or "")[:4000]),
             )
             for step in steps:
                 conn.execute(
@@ -1336,6 +1606,7 @@ class TaskStore:
             "status": "running",
             "started_at": started_at,
             "finished_at": "",
+            "params": json.loads(params_json) if params_json else {},
         }
 
     def running_workflow_run(self, task_id: str) -> dict[str, Any] | None:
@@ -1424,6 +1695,11 @@ class TaskStore:
         run["total_steps"] = sum(summary.values())
         run["succeeded_steps"] = summary.get("success", 0)
         run["failed_steps"] = summary.get("failed", 0)
+        raw_params = str(run.get("params_json") or "")
+        try:
+            run["params"] = json.loads(raw_params) if raw_params else {}
+        except ValueError:
+            run["params"] = {}
         return run
 
     # ------------------------------------------------------------ 原生同步
@@ -1519,6 +1795,9 @@ class TaskStore:
         source_table: str = "",
         target_table: str = "",
         rows: int = 0,
+        read_rows: int = 0,
+        dirty_rows: int = 0,
+        elapsed_ms: int = 0,
         error: str = "",
         watermark_before: str = "",
         watermark_after: str = "",
@@ -1527,13 +1806,15 @@ class TaskStore:
             cur = conn.execute(
                 "INSERT INTO sync_event (project_id, task_id, task_name,"
                 " revision, mode, source_id, source_table, target_table,"
-                " status, rows, error, watermark_before, watermark_after,"
-                " created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " status, rows, read_rows, dirty_rows, elapsed_ms, error,"
+                " watermark_before, watermark_after, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (task.project_id, task.task_id, task.name[:80],
                  int(task.revision), mode, source_id, source_table,
-                 target_table, status, int(rows), (error or "")[:500],
-                 (watermark_before or "")[:500], (watermark_after or "")[:500],
-                 self._now()),
+                 target_table, status, int(rows), int(read_rows),
+                 int(dirty_rows), int(elapsed_ms), (error or "")[:500],
+                 (watermark_before or "")[:500],
+                 (watermark_after or "")[:500], self._now()),
             )
             return int(cur.lastrowid)
 
@@ -1550,6 +1831,151 @@ class TaskStore:
         with self._connect() as conn:
             rows = conn.execute(sql, tuple(params)).fetchall()
         return [dict(row) for row in rows]
+
+    # ------------------------------------------------------------ 同步脏数据
+    def record_sync_dirty(
+        self,
+        task: Task,
+        *,
+        target_table: str,
+        rows: list[dict[str, Any]],
+        audit_id: int = 0,
+    ) -> int:
+        """记录提交时被跳过的脏数据行（行 JSON + 失败原因）。"""
+        if not rows:
+            return 0
+        now = self._now()
+        with self._connect() as conn:
+            for item in rows:
+                conn.execute(
+                    "INSERT INTO sync_dirty (project_id, task_id, task_name,"
+                    " target_table, audit_id, row_json, error, created_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (task.project_id, task.task_id, task.name[:80],
+                     target_table, int(audit_id),
+                     json.dumps(item.get("row") or {}, ensure_ascii=False,
+                                default=str)[:4000],
+                     str(item.get("error") or "")[:500], now),
+                )
+        return len(rows)
+
+    def list_sync_dirty(
+        self, *, task_id: str | None = None, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM sync_dirty"
+        params: list[Any] = []
+        if task_id:
+            sql += " WHERE task_id = ?"
+            params.append(task_id)
+        sql += " ORDER BY dirty_id DESC LIMIT ?"
+        params.append(max(1, int(limit)))
+        with self._connect() as conn:
+            rows = conn.execute(sql, tuple(params)).fetchall()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            try:
+                item["row"] = json.loads(item.get("row_json") or "{}")
+            except ValueError:
+                item["row"] = {}
+            out.append(item)
+        return out
+
+    # ------------------------------------------------------------ 补数（Taier）
+    def create_backfill(
+        self,
+        task: Task,
+        *,
+        start_date: str,
+        end_date: str,
+        dates: list[str],
+    ) -> dict[str, Any]:
+        """创建一次补数记录（主记录 + 每个业务日期一条 pending 明细）。"""
+        backfill_id = f"bf-{uuid.uuid4().hex[:12]}"
+        now = self._now()
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO task_backfill (backfill_id, project_id, task_id,"
+                " task_name, kind, start_date, end_date, status, total,"
+                " succeeded, failed, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, 'running', ?, 0, 0, ?)",
+                (backfill_id, task.project_id, task.task_id, task.name[:80],
+                 task.kind, start_date, end_date, len(dates), now),
+            )
+            for bizdate in dates:
+                conn.execute(
+                    "INSERT INTO task_backfill_item (backfill_id, bizdate,"
+                    " status, created_at) VALUES (?, ?, 'pending', ?)",
+                    (backfill_id, bizdate, now),
+                )
+        return self.backfill(backfill_id) or {"backfill_id": backfill_id}
+
+    def update_backfill_item(
+        self,
+        backfill_id: str,
+        bizdate: str,
+        *,
+        status: str,
+        rows: int = 0,
+        error: str = "",
+        elapsed_ms: int = 0,
+        run_id: str = "",
+    ) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE task_backfill_item SET status = ?, rows = ?, error = ?,"
+                " elapsed_ms = ?, run_id = ? "
+                "WHERE backfill_id = ? AND bizdate = ?",
+                (status, int(rows), (error or "")[:500], int(elapsed_ms),
+                 run_id or "", backfill_id, bizdate),
+            )
+
+    def finish_backfill(
+        self, backfill_id: str, *, status: str, succeeded: int, failed: int
+    ) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE task_backfill SET status = ?, succeeded = ?, "
+                "failed = ? WHERE backfill_id = ?",
+                (status, int(succeeded), int(failed), backfill_id),
+            )
+
+    def _backfill_items(self, backfill_id: str) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM task_backfill_item WHERE backfill_id = ? "
+                "ORDER BY bizdate",
+                (backfill_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def backfill(self, backfill_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM task_backfill WHERE backfill_id = ?",
+                (backfill_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        record = dict(row)
+        record["items"] = self._backfill_items(backfill_id)
+        return record
+
+    def list_backfills(
+        self, task_id: str, *, limit: int = 20
+    ) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM task_backfill WHERE task_id = ? "
+                "ORDER BY created_at DESC LIMIT ?",
+                (task_id, max(1, int(limit))),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            record = dict(row)
+            record["items"] = self._backfill_items(record["backfill_id"])
+            out.append(record)
+        return out
 
     def move(self, task_id: str, folder: str) -> Task:
         """把任务移动到另一个文件夹（元数据操作，不生成新版本）。"""

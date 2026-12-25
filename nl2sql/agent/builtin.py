@@ -36,13 +36,14 @@ class BuiltinDeps:
 
     __slots__ = ("semantic_model", "compiler", "guard", "adapter", "cache",
                  "catalog", "knowledge", "planner", "session_state",
-                 "skill_catalog", "task_store", "project_info")
+                 "skill_catalog", "task_store", "project_info", "project_manager")
 
     def __init__(self, *, semantic_model: Any = None, compiler: Any = None,
                  guard: Any = None, adapter: Any = None, cache: Any = None,
                  catalog: Any = None, knowledge: Any = None,
                  planner: Any = None, skill_catalog: Any = None,
-                 task_store: Any = None, project_info: Any = None) -> None:
+                 task_store: Any = None, project_info: Any = None,
+                 project_manager: Any = None) -> None:
         self.semantic_model = semantic_model
         self.compiler = compiler
         self.guard = guard
@@ -55,6 +56,8 @@ class BuiltinDeps:
         # M7：任务库（None = 不启用任务工具）与项目信息（callable 或 dict）。
         self.task_store = task_store
         self.project_info = project_info
+        # M7.5：跨项目管理回调（None = 不启用项目增删工具）。
+        self.project_manager = project_manager
 
 
 # ===================================================================== 工具

@@ -709,6 +709,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/projects/{project_id}/tasks/{task_id}/backfill": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Backfill Task
+         * @description 补数：按业务日期区间逐日执行 SQL 任务或工作流，逐日记录结果。
+         *
+         *     每个业务日期注入 ``bizdate``（以及 yyyyMMdd 等派生变量），自定义 params
+         *     原样透传；支持的任务类型为只读 SQL 任务与工作流任务。
+         */
+        post: operations["backfill_task_api_projects__project_id__tasks__task_id__backfill_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{project_id}/tasks/{task_id}/backfills": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Backfills */
+        get: operations["list_backfills_api_projects__project_id__tasks__task_id__backfills_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/projects/{project_id}/tasks/{task_id}/move": {
         parameters: {
             query?: never;
@@ -870,7 +910,7 @@ export interface paths {
         put?: never;
         /**
          * Sync Commit
-         * @description 凭预演凭据提交：重读源表核对后，在目标 SQLite 单事务里写入。
+         * @description 凭预演凭据提交：重读源表核对后，在目标库单事务里写入。
          */
         post: operations["sync_commit_api_projects__project_id__tasks__task_id__sync_commit_post"];
         delete?: never;
@@ -1096,6 +1136,50 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** BackfillListResponse */
+        BackfillListResponse: {
+            /** Backfills */
+            backfills?: {
+                [key: string]: unknown;
+            }[];
+            /** Task Id */
+            task_id: string;
+        } & {
+            [key: string]: unknown;
+        };
+        /**
+         * BackfillRequest
+         * @description 补数：按业务日期区间逐日执行任务（Taier FillData 启发）。
+         */
+        BackfillRequest: {
+            /**
+             * End Date
+             * @description 结束业务日期 YYYY-MM-DD（含）
+             */
+            end_date: string;
+            /**
+             * Params
+             * @description 自定义参数；每个业务日期自动注入 bizdate
+             */
+            params?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Start Date
+             * @description 起始业务日期 YYYY-MM-DD
+             */
+            start_date: string;
+        };
+        /** BackfillResponse */
+        BackfillResponse: {
+            /** Backfill */
+            backfill?: {
+                [key: string]: unknown;
+            };
+            task?: components["schemas"]["TaskSummary"] | null;
+        } & {
+            [key: string]: unknown;
+        };
         /** CacheRefreshResponse */
         CacheRefreshResponse: {
             /**
@@ -2231,12 +2315,21 @@ export interface components {
          * @description 凭同步预演凭据提交；必须显式确认。
          */
         SyncCommitRequest: {
+            /** Bizdate */
+            bizdate?: string | null;
             /**
              * Confirm
              * @description 必须显式确认才提交
              * @default false
              */
             confirm: boolean;
+            /**
+             * Params
+             * @description 运行时参数（filters/const 里的 ${name}）
+             */
+            params?: {
+                [key: string]: unknown;
+            } | null;
             /** Preview Id */
             preview_id: string;
         };
@@ -2249,6 +2342,14 @@ export interface components {
              * @default false
              */
             created_table: boolean;
+            /** Dirty */
+            dirty?: unknown;
+            /** Dirty Rows */
+            dirty_rows?: unknown;
+            /** Elapsed Ms */
+            elapsed_ms?: unknown;
+            /** Read Rows */
+            read_rows?: unknown;
             /** Rows */
             rows?: unknown;
             /**
@@ -2269,8 +2370,24 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        /**
+         * SyncExecRequest
+         * @description 同步预演的可选请求体：传运行参数（filters 里的 ${bizdate} 等）。
+         */
+        SyncExecRequest: {
+            /** Bizdate */
+            bizdate?: string | null;
+            /** Params */
+            params?: {
+                [key: string]: unknown;
+            } | null;
+        };
         /** SyncInfoResponse */
         SyncInfoResponse: {
+            /** Dirty */
+            dirty?: {
+                [key: string]: unknown;
+            }[];
             /** Events */
             events?: {
                 [key: string]: unknown;
@@ -2290,11 +2407,17 @@ export interface components {
             audit_id?: unknown;
             /** Columns */
             columns?: unknown;
+            /** Dirty Limit */
+            dirty_limit?: unknown;
+            /** Elapsed Ms */
+            elapsed_ms?: unknown;
             /**
              * Expires At
              * @default
              */
             expires_at: string;
+            /** Mapping */
+            mapping?: unknown;
             /** Max Affected */
             max_affected?: unknown;
             /**
@@ -2307,6 +2430,8 @@ export interface components {
              * @default
              */
             preview_id: string;
+            /** Read Rows */
+            read_rows?: unknown;
             /** Rows */
             rows?: unknown;
             /** Sample */
@@ -2597,6 +2722,18 @@ export interface components {
         };
         /** TaskRunRequest */
         TaskRunRequest: {
+            /**
+             * Bizdate
+             * @description 业务日期 YYYY-MM-DD（${bizdate} 等内置变量），缺省今天
+             */
+            bizdate?: string | null;
+            /**
+             * Params
+             * @description 运行时参数：替换 SQL 里的 ${name} 占位符（如 ${bizdate}）
+             */
+            params?: {
+                [key: string]: unknown;
+            } | null;
             /** Source Id */
             source_id?: string | null;
         };
@@ -2909,6 +3046,21 @@ export interface components {
             task?: components["schemas"]["TaskSummary"] | null;
         } & {
             [key: string]: unknown;
+        };
+        /** WorkflowRunRequest */
+        WorkflowRunRequest: {
+            /**
+             * Bizdate
+             * @description 业务日期 YYYY-MM-DD，缺省今天
+             */
+            bizdate?: string | null;
+            /**
+             * Params
+             * @description 运行时参数：替换步骤 SQL 里的 ${name} 占位符
+             */
+            params?: {
+                [key: string]: unknown;
+            } | null;
         };
         /** WorkflowRunsResponse */
         WorkflowRunsResponse: {
@@ -4504,6 +4656,76 @@ export interface operations {
             };
         };
     };
+    backfill_task_api_projects__project_id__tasks__task_id__backfill_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                task_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BackfillRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BackfillResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_backfills_api_projects__project_id__tasks__task_id__backfills_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                project_id: string;
+                task_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BackfillListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     move_task_api_projects__project_id__tasks__task_id__move_post: {
         parameters: {
             query?: never;
@@ -4719,7 +4941,11 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["WorkflowRunRequest"] | null;
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {
@@ -4889,7 +5115,11 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["SyncExecRequest"] | null;
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {
@@ -4921,7 +5151,11 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["WorkflowRunRequest"] | null;
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {

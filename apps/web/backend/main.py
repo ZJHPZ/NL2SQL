@@ -73,13 +73,81 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         projects_root = os.environ.get("NL2SQL_PROJECTS_DIR") or os.path.join(
             os.getcwd(), "projects")
+        store = ProjectStore(projects_root)
         hub = ProjectHub(
-            ProjectStore(projects_root),
+            store,
             provider=provider,
             default_engine=holder.engine,
             default_cfg=cfg,
             default_warnings=holder.warnings,
         )
+        # M7.5：让模型能用自然语言增删项目。回调封装 ProjectStore 的
+        # list/create/delete，注入到每个引擎（含默认引擎）；核心层只调
+        # `(action, **kwargs)` 这个协议，不 import Web 层，依赖方向单向。
+        import re as _re
+        import random as _random
+        import string as _string
+
+        def _project_manager(action: str, **kwargs) -> dict:
+            if action == "list":
+                items = []
+                for meta in store.list_projects():
+                    items.append({
+                        "id": meta["id"],
+                        "name": meta.get("name") or meta["id"],
+                        "description": meta.get("description") or "",
+                        "source_count": len(meta.get("sources") or []),
+                        "sources": [s.get("source_id") for s in meta.get("sources") or []],
+                    })
+                return {"projects": items}
+            if action == "create":
+                name = str(kwargs.get("name") or "").strip()
+                if not name:
+                    raise ValueError("项目名称不能为空")
+                project_id = str(kwargs.get("project_id") or "").strip().lower()
+                if not project_id:
+                    slug = _re.sub(r"[^a-z0-9_-]+", "-", name.lower()).strip("-_")
+                    slug = _re.sub(r"-+", "-", slug)[:24]
+                    if not slug or not slug[0].isalpha():
+                        slug = "proj-" + "".join(
+                            _random.choices(_string.ascii_lowercase, k=4))
+                    base, counter = slug, 2
+                    while store.exists(slug):
+                        slug = f"{base[:24]}-{counter}"
+                        counter += 1
+                        if counter > 50:
+                            slug = "proj-" + "".join(
+                                _random.choices(_string.ascii_lowercase, k=6))
+                    project_id = slug
+                meta = store.create(
+                    project_id, name=name,
+                    description=str(kwargs.get("description") or "").strip(),
+                )
+                return {"id": meta["id"], "name": meta.get("name") or meta["id"],
+                        "description": meta.get("description") or "",
+                        "note": "项目已创建；尚未配置数据源，引擎未就绪属正常"}
+            if action == "delete":
+                project_id = str(kwargs.get("project_id") or "").strip()
+                if not project_id:
+                    raise ValueError("缺少项目 id")
+                store.delete(project_id)
+                # 与 UI 删除路由保持一致：删除后必须让 hub 失效并关闭引擎，
+                # 否则已缓存的 EngineEntry 仍指向已删除目录，后续请求会命中陈旧引擎。
+                hub.invalidate(project_id)
+                return {"deleted": project_id}
+            raise ValueError(f"未知的项目管理动作：{action}")
+
+        # 把回调挂到已存在的默认引擎，并让 hub 把它传给未来懒加载的引擎。
+        # 注意时序：默认引擎在 connect() 时就装配好了 agent 工具集，那时
+        # project_manager 还是 None，项目增删工具没注册。这里补一次
+        # rebuild_toolset，让工具集按「已注入回调」重新装配。
+        if holder.engine is not None:
+            holder.engine.project_manager = _project_manager
+            try:
+                holder.engine.rebuild_toolset()
+            except Exception as exc:  # noqa: BLE001 - 重装配失败不阻断服务
+                holder.warnings.append(f"项目增删工具装配失败: {exc}")
+        hub.project_manager = _project_manager
         app.state.project_hub = hub
         # 工作流 cron 调度线程：只有项目中心可用时才启动。线程内部只扫
         # 已启用的 workflow_schedule，失败只记日志，不阻断服务。
