@@ -8233,3 +8233,26 @@ body.pane-resizing-y * {
   .sem-row-head { display: none; }
   .sem-lists { grid-template-columns: minmax(0, 1fr); }
 }
+
+/* 时间锚点校验态：非法时标红并在旁边给格式提示（不改变布局，随主题走 --bad） */
+.nowfield input[aria-invalid="true"] { border-color: var(--bad); }
+.nowfield-err {
+  color: var(--bad);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+
+/* 舞台视图的请求错误条：与提问框同宽、左对齐（stage-inner 默认居中收缩） */
+.stage-alert {
+  align-self: stretch;
+  width: 100%;
+  text-align: left;
+}
+
+/* 舞台视图的请求错误条：与提问框同宽、左对齐（stage-inner 默认居中收缩） */
+.stage-alert {
+  align-self: stretch;
+  width: 100%;
+  text-align: left;
+}

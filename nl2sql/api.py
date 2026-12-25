@@ -25,6 +25,7 @@ from .contracts.storage import StorageBundle
 from .errors import ConfigError, QueryTimeoutError
 from .registry import Registry
 from .sqlcheck import dialect_for_adapter
+from .timeanchor import DATE_HINT, InvalidTimeAnchor, normalize_now
 
 
 class NL2SQL:
@@ -797,7 +798,19 @@ class NL2SQL:
         # 相对时间（本月/上月/昨天）必须有锚点，否则规划器会静默丢掉时间
         # 条件、把"上个月"答成全时段（实测踩过：status=ok 但口径是错的）。
         # 优先级：显式参数 > 配置 > 真实今天。评测/复现仍应显式传 now。
-        resolved_now = now or self.config.now or date.today().isoformat()
+        # 非法锚点**不能静默当成没填**：直接返回明确错误，避免相对时间被悄悄忽略。
+        raw_now = now or self.config.now
+        try:
+            resolved_now = normalize_now(raw_now) or date.today().isoformat()
+        except InvalidTimeAnchor as exc:
+            return QueryOutcome(
+                status="error", question=question,
+                source_id=source_cfg.source_id,
+                error_code="INVALID_TIME_ANCHOR",
+                message=str(exc),
+                suggestions=[f"把时间锚点改成 {DATE_HINT}，或留空使用今天"],
+                notes=[f"收到的时间锚点: {raw_now!r}"],
+            )
 
         self.connect()
         if self._agent is None:

@@ -298,6 +298,14 @@ function EnvChips({ info }: { info: InfoResponse }) {
   )
 }
 
+/** 时间锚点格式校验：只接受真实存在的 YYYY-MM-DD（与后端同一口径）。 */
+function isValidIsoDate(v: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(v)) return false
+  const [y, m, d] = v.split('-').map(Number)
+  const dt = new Date(y, m - 1, d)
+  return dt.getFullYear() === y && dt.getMonth() === m - 1 && dt.getDate() === d
+}
+
 export default function App() {
   const [info, setInfo] = useState<InfoResponse | null>(null)
   const [bootError, setBootError] = useState<string | null>(null)
@@ -470,6 +478,12 @@ export default function App() {
   const runQuery = async (override?: string) => {
     const q = (override ?? question).trim()
     if (!q || busy) return
+    // 时间锚点非法就不发请求：明确报错，别让后端把「上个月」当成没填
+    const anchor = now.trim()
+    if (anchor && !isValidIsoDate(anchor)) {
+      setReqError(`时间锚点「${anchor}」不合法：请填 YYYY-MM-DD（例如 2024-06-30），或留空使用今天。`)
+      return
+    }
     setBusy(true)
     setReqError(null)
     setStages([])
@@ -497,7 +511,7 @@ export default function App() {
         question: q,
         source_id: info?.default_source ?? null,
         // agent 模式下时间锚点由会话保留，这里仍传首轮锚点
-        now: now || null,
+        now: anchor || null,
         session_id: sessionId,
       },
       {
@@ -641,6 +655,10 @@ export default function App() {
       </div>
     ) : null
 
+  // 时间锚点格式校验：非法时输入框标红并提示（不拦输入，只拦提交）
+  const anchorText = now.trim()
+  const nowInvalid = anchorText !== '' && !isValidIsoDate(anchorText)
+
   // 提问框在「舞台」与「工作区」复用；紧凑模式由 .composer-compact 收窄。
   const composer = (
     <div className={stageMode ? 'askbar composer' : 'askbar composer composer-compact'}>
@@ -685,7 +703,11 @@ export default function App() {
                title="相对时间锚点（默认今天）：让「本月/上月」有确定含义，且可复现；留空按服务端今天">
           时间锚点
           <input id="now-input" value={now} placeholder="YYYY-MM-DD（留空=今天）"
+                 aria-invalid={nowInvalid || undefined}
                  onChange={(e) => setNow(e.target.value)} />
+          {nowInvalid && (
+            <span className="nowfield-err" role="alert">格式应为 YYYY-MM-DD</span>
+          )}
         </label>
         <span className="composer-hint">Enter 直接查询 · 结果可导出</span>
       </div>
@@ -936,6 +958,12 @@ export default function App() {
                 </p>
 
                 {composer}
+
+                {reqError && (
+                  <div className="alert alert-bad stage-alert" role="alert">
+                    {reqError}
+                  </div>
+                )}
 
                 {(() => {
                   const examples = deriveExamples(info)

@@ -16,6 +16,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 
 from nl2sql.contracts.pipeline import QueryOutcome
+from nl2sql.timeanchor import InvalidTimeAnchor, normalize_now
 
 from ..deps import get_engine
 from ..schemas import (
@@ -82,6 +83,13 @@ def query_stream(question: str, source_id: str | None = None,
     def _frame(event: str, data: Any) -> str:
         return (f"event: {event}\n"
                 f"data: {json.dumps(data, ensure_ascii=False, default=str)}\n\n")
+
+    # SSE 的 now 走 query 参数，不经过 Pydantic；这里同样守住格式：
+    # 非法锚点明确 422，不能静默当成没填（否则「上个月」会答成全时段）。
+    try:
+        now = normalize_now(now)
+    except InvalidTimeAnchor as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
 
     def gen():
         q: "queue.Queue[dict[str, Any] | None]" = queue.Queue()

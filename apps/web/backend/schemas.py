@@ -10,6 +10,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from nl2sql.timeanchor import InvalidTimeAnchor, normalize_now
+
 
 def _must_not_be_blank(v: str) -> str:
     """拒绝纯空白输入。
@@ -22,6 +24,18 @@ def _must_not_be_blank(v: str) -> str:
     if not v or not v.strip():
         raise ValueError("不能为空或纯空白")
     return v.strip()
+
+
+def _clean_now(v: str | None) -> str | None:
+    """时间锚点只接受 ISO 日期（可带时间），规范化成 YYYY-MM-DD。
+
+    非法值直接 422，**不再静默当成没填**——否则「上个月」会被悄悄
+    当成没有时间条件，答成全时段。
+    """
+    try:
+        return normalize_now(v)
+    except InvalidTimeAnchor as exc:
+        raise ValueError(str(exc)) from None
 
 
 # --------------------------------------------------------------- 请求
@@ -42,6 +56,7 @@ class QueryRequest(BaseModel):
     )
 
     _v_question = field_validator("question")(_must_not_be_blank)
+    _v_now = field_validator("now")(_clean_now)
 
 
 class ExecuteRequest(BaseModel):
